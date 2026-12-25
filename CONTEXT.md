@@ -20,8 +20,8 @@ Each stage runs inside its own contract, ends at a read-only check (`check.md`),
 |---|---|---|---|
 | [00_bootstrap](stages/00_bootstrap/CONTEXT.md) | Done | Scaffold via `repo-factory`, add attribution, threat model, runbook, and lessons log | [pass](stages/00_bootstrap/check.md) (`d586621`) |
 | [01_template](stages/01_template/CONTEXT.md) | Done | Distill the 10 habits + ICM primitives into an ultra-lightweight `template/` payload | [pass](stages/01_template/check.md) (`7` core files, `1,030` est. tokens) |
-| `02_cli-plan-verify` | Planned | Implement read-only `plan` (with case-fold check) and `verify` in `tools/harness.py` | Unit tests pass; `plan` leaves target byte-identical |
-| `03_brand-and-apply` | Planned | Implement archive-first `apply`/`rollback`, `SKILL.md` Grill-Me wrapper, **plus deferred README branding (Nano Banana simple icon/headline at top + optional mid-page SVG)** | Round-trip apply/verify/rollback tests + dogfood `verify .` + visual check |
+| [02_cli-plan-verify](stages/02_cli-plan-verify/CONTEXT.md) | Done | Implement read-only `plan` (with case-fold check) and `verify` in `tools/harness.py` | [pass](stages/02_cli-plan-verify/check.md) (`17` unit tests, `42+` links, `verify_repo.py` pass) |
+| `03_brand-and-apply` | Active | Implement archive-first `apply`/`rollback`, `SKILL.md` Grill-Me wrapper, **plus deferred README branding (Nano Banana simple icon/headline at top + optional mid-page SVG)** | Round-trip apply/verify/rollback tests + dogfood `verify .` + visual check |
 | `04_release` | Planned | Finalize `README.md`, social preview guidance, and pre-push approval gate | `verify_repo.py` pass + explicit user approval to publish |
 
 ## Key Safety References
