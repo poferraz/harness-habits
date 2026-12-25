@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -1053,6 +1054,90 @@ def format_verify_text(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def validate_template_dir(template_dir: Path, include_github_pack: bool) -> str | None:
+    if not (template_dir / "core").is_dir():
+        return f"template core directory missing: {template_dir / 'core'}"
+    snippet_path = template_dir / "snippets" / "gitignore-default-deny.txt"
+    if not snippet_path.is_file():
+        return f"gitignore snippet missing: {snippet_path}"
+    if include_github_pack and not (template_dir / "github-pack").is_dir():
+        return f"template github-pack directory missing: {template_dir / 'github-pack'}"
+    return None
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def allocate_archive_dir(archive_root: Path) -> Path:
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    base_name = f"pre-harness-{ts}"
+    candidate = archive_root / base_name
+    if not candidate.exists():
+        return candidate
+    idx = 1
+    while True:
+        suffixed = archive_root / f"{base_name}-{idx:02d}"
+        if not suffixed.exists():
+            return suffixed
+        idx += 1
+
+
+def merge_gitignore_content(existing_text: str, snippet_text: str) -> str:
+    block = snippet_text.rstrip("\r\n") + "\n"
+    if not existing_text.strip():
+        return block
+    return existing_text.rstrip("\r\n") + "\n\n" + block
+
+
+def validate_manifest_rel_path(rel: Any, label: str) -> list[str]:
+    if not isinstance(rel, str) or not rel:
+        raise ValueError(f"invalid {label} path in manifest: {rel!r}")
+    if "\x00" in rel or "\\" in rel or rel.startswith("/") or re.match(r"^[A-Za-z]:", rel):
+        raise ValueError(f"unsafe {label} path in manifest: {rel!r}")
+    parts = rel.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError(f"path traversal segment in {label} manifest path: {rel!r}")
+    return parts
+
+
+def validate_target_path_no_escape(target_resolved: Path, rel: str, label: str) -> Path:
+    parts = validate_manifest_rel_path(rel, label)
+    curr = target_resolved
+    for idx, seg in enumerate(parts):
+        curr = curr / seg
+        is_last = idx == len(parts) - 1
+        if curr.is_symlink():
+            if is_last:
+                raise ValueError(f"symlink destination not permitted for {label}: '{rel}'")
+            if not safe_is_within(curr.resolve(), target_resolved):
+                raise ValueError(f"parent symlink escapes target boundary for {label}: '{rel}'")
+        elif not is_last and curr.exists() and not curr.is_dir():
+            raise ValueError(f"non-directory parent blocks {label}: '{rel}'")
+        if curr.exists() and not curr.is_symlink():
+            if not safe_is_within(curr.resolve(), target_resolved):
+                raise ValueError(f"resolved path escapes target boundary for {label}: '{rel}'")
+    return curr
+
+
+def find_latest_archive_dir(target_resolved: Path) -> Path | None:
+    archive_root = target_resolved / "_archive"
+    if not archive_root.is_dir() or archive_root.is_symlink():
+        return None
+    candidates = [
+        entry
+        for entry in archive_root.iterdir()
+        if entry.is_dir()
+        and not entry.is_symlink()
+        and entry.name.startswith("pre-harness-")
+        and (entry / "manifest.json").is_file()
+    ]
+    if not candidates:
+        return None
+    candidates.sort(key=lambda p: p.name, reverse=True)
+    return candidates[0]
+
+
 def handle_plan(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     try:
         pointer_keys = parse_pointers(args.pointers)
@@ -1066,18 +1151,9 @@ def handle_plan(args: argparse.Namespace, parser: argparse.ArgumentParser) -> in
         return 1
 
     template_dir = Path(args.template_dir) if args.template_dir else default_template_dir()
-    if not (template_dir / "core").is_dir():
-        print(f"error: template core directory missing: {template_dir / 'core'}", file=sys.stderr)
-        return 1
-    snippet_path = template_dir / "snippets" / "gitignore-default-deny.txt"
-    if not snippet_path.is_file():
-        print(f"error: gitignore snippet missing: {snippet_path}", file=sys.stderr)
-        return 1
-    if args.github_pack and not (template_dir / "github-pack").is_dir():
-        print(
-            f"error: template github-pack directory missing: {template_dir / 'github-pack'}",
-            file=sys.stderr,
-        )
+    tmpl_err = validate_template_dir(template_dir, args.github_pack)
+    if tmpl_err:
+        print(f"error: {tmpl_err}", file=sys.stderr)
         return 1
 
     project_name = args.project_name if args.project_name is not None else target.resolve().name
@@ -1094,6 +1170,330 @@ def handle_plan(args: argparse.Namespace, parser: argparse.ArgumentParser) -> in
         print(json.dumps(report, indent=2))
     else:
         print(format_plan_text(report))
+    return 0
+
+
+def handle_apply(args: argparse.Namespace) -> int:
+    try:
+        pointer_keys = parse_pointers(args.pointers)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    target = Path(args.target)
+    if not target.exists() or not target.is_dir():
+        print(f"error: target directory does not exist: {target}", file=sys.stderr)
+        return 1
+
+    template_dir = Path(args.template_dir) if args.template_dir else default_template_dir()
+    tmpl_err = validate_template_dir(template_dir, args.github_pack)
+    if tmpl_err:
+        print(f"error: {tmpl_err}", file=sys.stderr)
+        return 1
+
+    target_resolved = target.resolve()
+    project_name = args.project_name if args.project_name is not None else target_resolved.name
+
+    report = build_plan(
+        target=target,
+        template_dir=template_dir,
+        project_name=project_name,
+        summary=args.summary,
+        pointer_keys=pointer_keys,
+        include_github_pack=args.github_pack,
+    )
+
+    if report["blocked_by_collision"]:
+        print(format_plan_text(report), file=sys.stderr)
+        print(
+            "error: apply blocked by unresolved collision(s); zero files were created or modified.",
+            file=sys.stderr,
+        )
+        return 1
+
+    print(format_plan_text(report))
+
+    if not args.yes:
+        try:
+            answer = input("Proceed with apply? [y/N]: ").strip().lower()
+        except EOFError:
+            print("\nAborted: no changes made.", file=sys.stderr)
+            return 2
+        if answer not in {"y", "yes"}:
+            print("Aborted: no changes made.", file=sys.stderr)
+            return 2
+
+    non_skip_actions = [a for a in report["actions"] if a["action"] != "SKIP"]
+    if not non_skip_actions:
+        print("No changes needed: all target files already match.")
+        return 0
+
+    incoming_items = collect_incoming_items(
+        template_dir=template_dir,
+        project_name=project_name,
+        summary=args.summary,
+        pointer_keys=pointer_keys,
+        include_github_pack=args.github_pack,
+    )
+    rendered_map = {dest_rel: rendered_bytes for dest_rel, _, rendered_bytes in incoming_items}
+
+    # Precompute newly created parent directories deterministically BEFORE creating archive or writing
+    missing_dirs: set[str] = set()
+    for act in non_skip_actions:
+        for prefix in parent_prefixes(act["path"]):
+            if not (target_resolved / prefix).exists():
+                missing_dirs.add(prefix)
+    created_dirs = sorted(missing_dirs, key=lambda p: (p.count("/"), p))
+
+    archive_root = (
+        Path(args.archive_dir).resolve() if args.archive_dir else (target_resolved / "_archive")
+    )
+    try:
+        archive_path = allocate_archive_dir(archive_root)
+        files_dir = archive_path / "files"
+        files_dir.mkdir(parents=True, exist_ok=False)
+    except OSError as exc:
+        print(f"error: failed to allocate archive directory: {exc}", file=sys.stderr)
+        return 1
+
+    replaced: list[dict[str, str]] = []
+    appended: list[dict[str, str]] = []
+    newly_created: list[str] = []
+    skipped = [a["path"] for a in report["actions"] if a["action"] == "SKIP"]
+
+    # Copy existing replaced/appended files into archive with SHA-256 verification BEFORE mutating target
+    try:
+        for act in non_skip_actions:
+            rel_path = act["path"]
+            kind = act["action"]
+            if kind in {"ARCHIVE", "APPEND"}:
+                src_file = target_resolved / rel_path
+                if src_file.is_symlink() or not safe_is_within(src_file.resolve(), target_resolved):
+                    print(
+                        f"error: unsafe source path during archive: {rel_path}",
+                        file=sys.stderr,
+                    )
+                    return 1
+                src_bytes = src_file.read_bytes()
+                src_sha = sha256_bytes(src_bytes)
+
+                backup_rel = f"files/{rel_path}"
+                dst_file = archive_path / backup_rel
+                dst_file.parent.mkdir(parents=True, exist_ok=True)
+                dst_file.write_bytes(src_bytes)
+                dst_sha = sha256_bytes(dst_file.read_bytes())
+                if src_sha != dst_sha:
+                    print(
+                        f"error: SHA-256 mismatch while archiving '{rel_path}'",
+                        file=sys.stderr,
+                    )
+                    return 1
+
+                entry = {"path": rel_path, "backup": backup_rel, "sha256": src_sha}
+                if kind == "ARCHIVE":
+                    replaced.append(entry)
+                else:
+                    appended.append(entry)
+            elif kind in {"ADD", "POINTER"}:
+                newly_created.append(rel_path)
+
+        manifest = {
+            "schema_version": 1,
+            "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "target": str(target_resolved),
+            "project_name": project_name,
+            "replaced": replaced,
+            "appended": appended,
+            "newly_created": newly_created,
+            "created_dirs": created_dirs,
+            "skipped": skipped,
+        }
+        (archive_path / "manifest.json").write_text(
+            json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+        )
+    except OSError as exc:
+        print(f"error: archive preparation failed before target write: {exc}", file=sys.stderr)
+        return 1
+
+    # Mutate target only after archive backups and manifest.json succeed
+    try:
+        for act in non_skip_actions:
+            rel_path = act["path"]
+            kind = act["action"]
+            dest_file = target_resolved / rel_path
+            dest_file.parent.mkdir(parents=True, exist_ok=True)
+            if dest_file.is_symlink() or not safe_is_within(
+                dest_file.parent.resolve(), target_resolved
+            ):
+                print(f"error: unsafe destination path during write: {rel_path}", file=sys.stderr)
+                return 1
+            if kind == "APPEND":
+                existing_text = dest_file.read_text(encoding="utf-8", errors="replace")
+                snippet_text = rendered_map[rel_path].decode("utf-8")
+                merged = merge_gitignore_content(existing_text, snippet_text)
+                dest_file.write_text(merged, encoding="utf-8")
+            else:
+                dest_file.write_bytes(rendered_map[rel_path])
+    except OSError as exc:
+        print(f"error: failed writing target files: {exc}", file=sys.stderr)
+        return 1
+
+    print("")
+    print(f"Apply complete.")
+    print(f"  Archive:       {archive_path}")
+    print(f"  Manifest:      {archive_path / 'manifest.json'}")
+    print(f"  Added/Pointer: {len(newly_created)}")
+    print(f"  Archived:      {len(replaced)}")
+    print(f"  Appended:      {len(appended)}")
+    print(f"  Skipped:       {len(skipped)}")
+    print(f"Next: run `python3 tools/harness.py verify {args.target}`")
+    return 0
+
+
+def handle_rollback(args: argparse.Namespace) -> int:
+    target = Path(args.target)
+    if not target.exists() or not target.is_dir():
+        print(f"error: target directory does not exist: {target}", file=sys.stderr)
+        return 1
+    target_resolved = target.resolve()
+
+    if args.archive:
+        archive_path = Path(args.archive).resolve()
+        if not archive_path.is_dir():
+            print(f"error: archive directory does not exist: {archive_path}", file=sys.stderr)
+            return 1
+    else:
+        found = find_latest_archive_dir(target_resolved)
+        if found is None:
+            print(
+                f"error: no pre-harness-* archive with manifest.json found under {target_resolved / '_archive'}",
+                file=sys.stderr,
+            )
+            return 1
+        archive_path = found.resolve()
+
+    manifest_path = archive_path / "manifest.json"
+    if not manifest_path.is_file() or manifest_path.is_symlink():
+        print(f"error: manifest.json missing or invalid in {archive_path}", file=sys.stderr)
+        return 1
+
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"error: failed to load manifest.json: {exc}", file=sys.stderr)
+        return 1
+
+    if not isinstance(manifest, dict) or manifest.get("schema_version") != 1:
+        print("error: unsupported or invalid manifest schema_version (expected 1)", file=sys.stderr)
+        return 1
+
+    replaced = manifest.get("replaced")
+    appended = manifest.get("appended")
+    newly_created = manifest.get("newly_created")
+    created_dirs = manifest.get("created_dirs")
+    if not all(isinstance(x, list) for x in (replaced, appended, newly_created, created_dirs)):
+        print("error: malformed manifest lists in manifest.json", file=sys.stderr)
+        return 1
+
+    # Pre-flight validation & SHA-256 verification BEFORE any target mutation
+    files_root = (archive_path / "files").resolve()
+    restore_plan: list[tuple[str, Path, bytes, str]] = []
+    delete_plan: list[tuple[str, Path]] = []
+    rmdir_plan: list[tuple[str, Path]] = []
+
+    try:
+        for group_name, entries in (("replaced", replaced), ("appended", appended)):
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    raise ValueError(f"invalid entry in manifest.{group_name}")
+                rel_path = entry.get("path")
+                backup_rel = entry.get("backup")
+                expected_sha = entry.get("sha256")
+                if not isinstance(expected_sha, str) or not expected_sha:
+                    raise ValueError(f"missing sha256 in manifest.{group_name} for {rel_path!r}")
+
+                dest_path = validate_target_path_no_escape(
+                    target_resolved, rel_path, f"{group_name}.path"
+                )
+                validate_manifest_rel_path(backup_rel, f"{group_name}.backup")
+                backup_path = archive_path / backup_rel
+                if backup_path.is_symlink() or not safe_is_within(
+                    backup_path.resolve(), files_root
+                ):
+                    raise ValueError(
+                        f"backup path escapes archive files root: {backup_rel!r}"
+                    )
+                if not backup_path.is_file():
+                    raise ValueError(f"missing backup file: {backup_path}")
+
+                backup_bytes = backup_path.read_bytes()
+                actual_sha = sha256_bytes(backup_bytes)
+                if actual_sha != expected_sha:
+                    raise ValueError(
+                        f"SHA-256 verification failed for '{backup_rel}': "
+                        f"expected {expected_sha}, got {actual_sha}"
+                    )
+                restore_plan.append((rel_path, dest_path, backup_bytes, expected_sha))
+
+        for rel_path in newly_created:
+            dest_path = validate_target_path_no_escape(
+                target_resolved, rel_path, "newly_created"
+            )
+            delete_plan.append((rel_path, dest_path))
+
+        sorted_dirs = sorted(
+            created_dirs,
+            key=lambda p: (p.count("/") if isinstance(p, str) else 0, str(p)),
+            reverse=True,
+        )
+        for dir_rel in sorted_dirs:
+            dir_path = validate_target_path_no_escape(
+                target_resolved, dir_rel, "created_dirs"
+            )
+            rmdir_plan.append((dir_rel, dir_path))
+    except (ValueError, OSError) as exc:
+        print(f"error: rollback pre-flight failed: {exc}", file=sys.stderr)
+        return 1
+
+    if args.dry_run:
+        print(f"Harness Habits — Rollback Dry-Run ({target_resolved})")
+        print(f"Archive: {archive_path}")
+        for rel_path, _, _, _ in restore_plan:
+            print(f"  - RESTORE   {rel_path}")
+        for rel_path, _ in delete_plan:
+            print(f"  - DELETE    {rel_path}")
+        for dir_rel, _ in rmdir_plan:
+            print(f"  - RMDIR_IF_EMPTY {dir_rel}")
+        print("Archive preserved intact; no changes made.")
+        return 0
+
+    try:
+        for rel_path, dest_path, backup_bytes, expected_sha in restore_plan:
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            dest_path.write_bytes(backup_bytes)
+            if sha256_bytes(dest_path.read_bytes()) != expected_sha:
+                print(
+                    f"error: post-restore SHA-256 mismatch on '{rel_path}'",
+                    file=sys.stderr,
+                )
+                return 1
+
+        for _, dest_path in delete_plan:
+            if dest_path.exists() and not dest_path.is_symlink() and dest_path.is_file():
+                dest_path.unlink()
+
+        for _, dir_path in rmdir_plan:
+            if dir_path.is_dir() and not dir_path.is_symlink():
+                if not any(dir_path.iterdir()):
+                    dir_path.rmdir()
+    except OSError as exc:
+        print(f"error: rollback failed during filesystem operation: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"Rollback complete from {archive_path}.")
+    print(f"  Restored:        {len(restore_plan)} file(s)")
+    print(f"  Removed created: {len(delete_plan)} file(s)")
+    print(f"  Archive kept:    {archive_path}")
     return 0
 
 
@@ -1203,6 +1603,70 @@ def build_parser() -> argparse.ArgumentParser:
         help="Emit structured JSON output instead of human-readable text",
     )
 
+    apply_parser = subparsers.add_parser(
+        "apply",
+        help="Archive-first installation after plan preview and explicit confirmation.",
+    )
+    apply_parser.add_argument("target", nargs="?", default=".", help="Target repository path (default: .)")
+    apply_parser.add_argument(
+        "--project-name",
+        default=None,
+        help="Project name for template substitution (default: target directory name)",
+    )
+    apply_parser.add_argument(
+        "--summary",
+        default=DEFAULT_SUMMARY,
+        help="One-line project summary for template substitution",
+    )
+    apply_parser.add_argument(
+        "--pointers",
+        default="claude,gemini",
+        help="Comma-separated runtime pointers (claude,gemini), 'all', or 'none' (default: claude,gemini)",
+    )
+    apply_parser.add_argument(
+        "--github-pack",
+        action="store_true",
+        help="Include optional template/github-pack/ files",
+    )
+    apply_parser.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        help="Skip interactive confirmation prompt after plan preview",
+    )
+    apply_parser.add_argument(
+        "--archive-dir",
+        default=None,
+        help="Override archive root directory (default: <target>/_archive)",
+    )
+    apply_parser.add_argument(
+        "--template-dir",
+        default=None,
+        help="Override template directory path (default: <repo>/template)",
+    )
+
+    rollback_parser = subparsers.add_parser(
+        "rollback",
+        help="Restore archived files from manifest.json and clean newly created files.",
+    )
+    rollback_parser.add_argument("target", nargs="?", default=".", help="Target repository path (default: .)")
+    rollback_parser.add_argument(
+        "--archive",
+        default=None,
+        help="Specific pre-harness-* archive directory (default: latest in <target>/_archive)",
+    )
+    rollback_parser.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        help="Accepted no-op confirmation flag for non-interactive usage",
+    )
+    rollback_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview restorations and removals without modifying files",
+    )
+
     return parser
 
 
@@ -1213,6 +1677,10 @@ def main(argv: list[str] | None = None) -> int:
         return handle_plan(args, parser)
     if args.command == "verify":
         return handle_verify(args)
+    if args.command == "apply":
+        return handle_apply(args)
+    if args.command == "rollback":
+        return handle_rollback(args)
     parser.error(f"unknown command: {args.command}")
     return 2
 

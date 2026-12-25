@@ -1,8 +1,9 @@
-"""Black-box acceptance tests for tools/harness.py (Stage 02: plan & verify)."""
+"""Black-box acceptance tests for tools/harness.py (Stages 02 & 03)."""
 
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import os
 import subprocess
@@ -16,21 +17,26 @@ HARNESS_PY = REPO_ROOT / "tools" / "harness.py"
 
 
 def run_harness(
-    *args: str, cwd: Path | None = None
+    *args: str, cwd: Path | None = None, stdin_text: str | None = None
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, str(HARNESS_PY), *args],
         cwd=str(cwd or REPO_ROOT),
+        input=stdin_text,
         capture_output=True,
         text=True,
         check=False,
     )
 
 
-def snapshot_tree(root: Path) -> dict[str, tuple[str, object, int]]:
+def snapshot_tree(
+    root: Path, *, exclude_archive: bool = False
+) -> dict[str, tuple[str, object, int]]:
     """Capture relative paths, types, content/link target, and mtime_ns."""
     entries: dict[str, tuple[str, object, int]] = {}
     for current, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+        if exclude_archive and "_archive" in dirnames:
+            dirnames.remove("_archive")
         cur_path = Path(current)
         for dname in sorted(dirnames):
             p = cur_path / dname
@@ -503,6 +509,277 @@ class TestVerifyCommand(unittest.TestCase):
     def test_verify_dogfood_current_repository(self) -> None:
         res = run_harness("verify", ".")
         self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def find_single_archive_dir(target: Path) -> Path:
+    archive_root = target / "_archive"
+    dirs = sorted(p for p in archive_root.iterdir() if p.is_dir() and p.name.startswith("pre-harness-"))
+    assert len(dirs) == 1, f"expected 1 archive dir, found {dirs}"
+    return dirs[0]
+
+
+class TestApplyAndRollbackCommands(unittest.TestCase):
+    CORE_PATHS = (
+        "AGENTS.md",
+        "CONTEXT.md",
+        "docs/THREAT-MODEL.md",
+        "docs/RUNBOOK.md",
+        "docs/LESSONS.md",
+        "stages/00_bootstrap/CONTEXT.md",
+        "stages/00_bootstrap/check.md",
+    )
+    GITHUB_PACK_PATHS = (
+        "SECURITY.md",
+        ".github/PULL_REQUEST_TEMPLATE.md",
+        ".github/dependabot.yml",
+        ".github/workflows/scorecard.yml",
+    )
+
+    def test_empty_repo_apply_verify_rollback_round_trip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "fresh-repo"
+            target.mkdir()
+
+            res_apply = run_harness(
+                "apply",
+                str(target),
+                "--project-name",
+                "WidgetApp",
+                "--summary",
+                "Widget summary line.",
+                "--yes",
+            )
+            self.assertEqual(res_apply.returncode, 0, res_apply.stderr or res_apply.stdout)
+
+            for rel in self.CORE_PATHS + ("CLAUDE.md", "GEMINI.md", ".gitignore"):
+                self.assertTrue((target / rel).is_file(), f"missing installed file: {rel}")
+
+            agents_text = (target / "AGENTS.md").read_text(encoding="utf-8")
+            context_text = (target / "CONTEXT.md").read_text(encoding="utf-8")
+            self.assertIn("WidgetApp", agents_text)
+            self.assertIn("Widget summary line.", agents_text)
+            self.assertIn("WidgetApp", context_text)
+            self.assertEqual((target / "CLAUDE.md").read_text(encoding="utf-8"), "@AGENTS.md\n")
+            self.assertEqual((target / "GEMINI.md").read_text(encoding="utf-8"), "@./AGENTS.md\n")
+
+            archive_dir = find_single_archive_dir(target)
+            manifest = json.loads((archive_dir / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["schema_version"], 1)
+            self.assertEqual(manifest["project_name"], "WidgetApp")
+            self.assertEqual(manifest["replaced"], [])
+            self.assertEqual(manifest["appended"], [])
+            self.assertIn("AGENTS.md", manifest["newly_created"])
+            self.assertIn("docs", manifest["created_dirs"])
+
+            res_verify = run_harness("verify", str(target))
+            self.assertEqual(res_verify.returncode, 0, res_verify.stderr or res_verify.stdout)
+
+            res_rollback = run_harness("rollback", str(target))
+            self.assertEqual(res_rollback.returncode, 0, res_rollback.stderr or res_rollback.stdout)
+
+            for rel in self.CORE_PATHS + ("CLAUDE.md", "GEMINI.md", ".gitignore"):
+                self.assertFalse((target / rel).exists(), f"rollback left file behind: {rel}")
+            for d in ("docs", "stages"):
+                self.assertFalse((target / d).exists(), f"rollback left empty dir behind: {d}")
+            self.assertTrue(archive_dir.is_dir(), "rollback must preserve _archive/")
+
+    def test_messy_repo_abort_apply_idempotency_and_rollback(self) -> None:
+        orig_agents = b"# Existing Team Rules\nDo not delete.\n"
+        orig_claude = b"Old custom claude instructions\n"
+        orig_cursorrules = b"legacy-cursor-rule=1\n"
+        orig_gitignore = b"*.log\ndist/"  # intentionally no trailing newline
+        orig_context = b"# Existing Context\n"
+
+        # 1. Interactive confirmation abort ('n' and EOF) leaves target byte-identical with no _archive/
+        for stdin_val in ("n\n", ""):
+            with self.subTest(stdin=repr(stdin_val)), tempfile.TemporaryDirectory() as tmp:
+                target = Path(tmp) / "abort-repo"
+                target.mkdir()
+                (target / "AGENTS.md").write_bytes(orig_agents)
+                (target / "CLAUDE.md").write_bytes(orig_claude)
+                (target / ".cursorrules").write_bytes(orig_cursorrules)
+                (target / ".gitignore").write_bytes(orig_gitignore)
+                (target / "CONTEXT.md").write_bytes(orig_context)
+
+                before = snapshot_tree(target)
+                res = run_harness("apply", str(target), stdin_text=stdin_val)
+                self.assertEqual(res.returncode, 2, res.stderr or res.stdout)
+                self.assertEqual(before, snapshot_tree(target))
+                self.assertFalse((target / "_archive").exists())
+
+        # 2. Approved apply --yes --github-pack -> idempotent re-apply -> verify -> rollback
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "messy-repo"
+            target.mkdir()
+            (target / "AGENTS.md").write_bytes(orig_agents)
+            (target / "CLAUDE.md").write_bytes(orig_claude)
+            (target / ".cursorrules").write_bytes(orig_cursorrules)
+            (target / ".gitignore").write_bytes(orig_gitignore)
+            (target / "CONTEXT.md").write_bytes(orig_context)
+
+            res_apply = run_harness("apply", str(target), "--github-pack", "--yes")
+            self.assertEqual(res_apply.returncode, 0, res_apply.stderr or res_apply.stdout)
+
+            # Verify archive backups and SHA-256 hashes in manifest.json
+            archive_dir = find_single_archive_dir(target)
+            manifest = json.loads((archive_dir / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["schema_version"], 1)
+
+            replaced_by_path = {e["path"]: e for e in manifest["replaced"]}
+            appended_by_path = {e["path"]: e for e in manifest["appended"]}
+            self.assertEqual(
+                set(replaced_by_path.keys()), {"AGENTS.md", "CLAUDE.md", "CONTEXT.md"}
+            )
+            self.assertEqual(set(appended_by_path.keys()), {".gitignore"})
+
+            expected_originals = {
+                "AGENTS.md": orig_agents,
+                "CLAUDE.md": orig_claude,
+                "CONTEXT.md": orig_context,
+                ".gitignore": orig_gitignore,
+            }
+            for rel, orig_bytes in expected_originals.items():
+                entry = replaced_by_path.get(rel) or appended_by_path[rel]
+                self.assertEqual(entry["sha256"], sha256_bytes(orig_bytes))
+                backup_file = archive_dir / entry["backup"]
+                self.assertTrue(backup_file.is_file())
+                self.assertEqual(backup_file.read_bytes(), orig_bytes)
+
+            # Legacy .cursorrules preserved untouched
+            self.assertEqual((target / ".cursorrules").read_bytes(), orig_cursorrules)
+            # GitHub pack installed
+            for rel in self.GITHUB_PACK_PATHS:
+                self.assertTrue((target / rel).is_file(), f"missing github-pack file: {rel}")
+
+            # .gitignore preserves original lines and appends default-deny cleanly
+            gi_text = (target / ".gitignore").read_text(encoding="utf-8")
+            self.assertTrue(gi_text.startswith("*.log\ndist/\n"))
+            self.assertEqual(gi_text.count("# --- harness-habits default-deny ---"), 1)
+
+            # Second apply --yes --github-pack is idempotent (no duplicate block, all SKIP)
+            res_plan2 = run_harness("plan", str(target), "--github-pack", "--json")
+            self.assertEqual(res_plan2.returncode, 0, res_plan2.stderr or res_plan2.stdout)
+            plan2 = json.loads(res_plan2.stdout)
+            self.assertTrue(all(a["action"] == "SKIP" for a in plan2["actions"]))
+
+            res_apply2 = run_harness("apply", str(target), "--github-pack", "--yes")
+            self.assertEqual(res_apply2.returncode, 0, res_apply2.stderr or res_apply2.stdout)
+            self.assertEqual(
+                (target / ".gitignore")
+                .read_text(encoding="utf-8")
+                .count("# --- harness-habits default-deny ---"),
+                1,
+            )
+
+            res_verify = run_harness("verify", str(target))
+            self.assertEqual(res_verify.returncode, 0, res_verify.stderr or res_verify.stdout)
+
+            # Rollback restores exact original bytes and removes newly added files/dirs
+            res_rb = run_harness("rollback", str(target), "--archive", str(archive_dir))
+            self.assertEqual(res_rb.returncode, 0, res_rb.stderr or res_rb.stdout)
+            for rel, orig_bytes in expected_originals.items():
+                self.assertEqual((target / rel).read_bytes(), orig_bytes)
+            self.assertEqual((target / ".cursorrules").read_bytes(), orig_cursorrules)
+            for rel in ("GEMINI.md", "docs/RUNBOOK.md", "stages/00_bootstrap/CONTEXT.md") + self.GITHUB_PACK_PATHS:
+                self.assertFalse((target / rel).exists(), f"rollback did not remove {rel}")
+            for d in ("docs", "stages", ".github"):
+                self.assertFalse((target / d).exists(), f"rollback left dir behind: {d}")
+            self.assertTrue((target / "_archive").is_dir())
+
+    def test_apply_refuses_collisions_before_creating_archive(self) -> None:
+        cases = ("case_file", "case_parent_dir", "symlink_dest")
+        for label in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                outside = base / "outside.md"
+                write_text(outside, "outside\n")
+                target = base / "collision-repo"
+                target.mkdir()
+
+                if label == "case_file":
+                    write_text(target / "context.md", "# lowercase\n")
+                elif label == "case_parent_dir":
+                    write_text(target / "Docs" / "notes.txt", "notes\n")
+                elif label == "symlink_dest":
+                    os.symlink(outside, target / "AGENTS.md")
+
+                before = snapshot_tree(target)
+                res = run_harness("apply", str(target), "--yes")
+                self.assertEqual(res.returncode, 1, res.stderr or res.stdout)
+                self.assertEqual(before, snapshot_tree(target))
+                self.assertFalse((target / "_archive").exists())
+
+    def test_rollback_guards_tampered_backup_traversal_and_dry_run(self) -> None:
+        # 1. Tampered backup fails SHA-256 check before modifying target
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "tamper-repo"
+            target.mkdir()
+            write_text(target / "AGENTS.md", "# Original\n")
+            res_apply = run_harness("apply", str(target), "--yes")
+            self.assertEqual(res_apply.returncode, 0, res_apply.stderr or res_apply.stdout)
+
+            archive_dir = find_single_archive_dir(target)
+            write_text(archive_dir / "files" / "AGENTS.md", "# Tampered backup\n")
+
+            before = snapshot_tree(target, exclude_archive=True)
+            res_rb = run_harness("rollback", str(target))
+            self.assertEqual(res_rb.returncode, 1)
+            self.assertEqual(before, snapshot_tree(target, exclude_archive=True))
+
+        # 2. --dry-run exits 0 without mutating target
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "dryrun-repo"
+            target.mkdir()
+            write_text(target / "AGENTS.md", "# Original\n")
+            res_apply = run_harness("apply", str(target), "--yes")
+            self.assertEqual(res_apply.returncode, 0, res_apply.stderr or res_apply.stdout)
+
+            before = snapshot_tree(target)
+            res_dry = run_harness("rollback", str(target), "--dry-run")
+            self.assertEqual(res_dry.returncode, 0, res_dry.stderr or res_dry.stdout)
+            self.assertEqual(before, snapshot_tree(target))
+
+        # 3. Malicious manifest traversal / absolute / symlink escape rejected before mutating target
+        malicious_cases = ("traversal_newly_created", "absolute_replaced", "symlink_escape")
+        for label in malicious_cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                outside_secret = base / "escape.txt"
+                write_text(outside_secret, "keep-me\n")
+                outside_dir = base / "outside_dir"
+                outside_dir.mkdir()
+                write_text(outside_dir / "victim.md", "victim\n")
+
+                target = base / "malicious-repo"
+                target.mkdir()
+                write_text(target / "AGENTS.md", "# Original\n")
+                res_apply = run_harness("apply", str(target), "--yes")
+                self.assertEqual(res_apply.returncode, 0, res_apply.stderr or res_apply.stdout)
+
+                archive_dir = find_single_archive_dir(target)
+                manifest_path = archive_dir / "manifest.json"
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+                if label == "traversal_newly_created":
+                    manifest["newly_created"] = ["../escape.txt"]
+                elif label == "absolute_replaced":
+                    manifest["replaced"][0]["path"] = str(outside_secret)
+                elif label == "symlink_escape":
+                    os.symlink(outside_dir, target / "escape_link")
+                    manifest["newly_created"] = ["escape_link/victim.md"]
+
+                manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+                before = snapshot_tree(target, exclude_archive=True)
+                res_rb = run_harness("rollback", str(target))
+                self.assertEqual(res_rb.returncode, 1, f"expected refusal for {label}")
+                self.assertEqual(before, snapshot_tree(target, exclude_archive=True))
+                self.assertEqual(outside_secret.read_text(encoding="utf-8"), "keep-me\n")
+                self.assertEqual((outside_dir / "victim.md").read_text(encoding="utf-8"), "victim\n")
 
 
 if __name__ == "__main__":
