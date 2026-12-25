@@ -506,6 +506,21 @@ class TestVerifyCommand(unittest.TestCase):
             res = run_harness("verify", str(target))
             self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
 
+    def test_verify_fails_cleanly_on_dangling_internal_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "dangling-symlink"
+            create_valid_icm_repo(target)
+            os.symlink("nonexistent.md", target / "broken_link.md")
+
+            res = run_harness("verify", str(target), "--json")
+            self.assertEqual(res.returncode, 1, res.stderr or res.stdout)
+            payload = json.loads(res.stdout)
+            self.assertEqual(payload["status"], "fail")
+            self.assertTrue(
+                any("broken_link.md" in item or "symlink" in item.lower() for item in payload["failures"]),
+                f"expected dangling symlink failure, got {payload['failures']}",
+            )
+
     def test_verify_dogfood_current_repository(self) -> None:
         res = run_harness("verify", ".")
         self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
@@ -780,6 +795,31 @@ class TestApplyAndRollbackCommands(unittest.TestCase):
                 self.assertEqual(before, snapshot_tree(target, exclude_archive=True))
                 self.assertEqual(outside_secret.read_text(encoding="utf-8"), "keep-me\n")
                 self.assertEqual((outside_dir / "victim.md").read_text(encoding="utf-8"), "victim\n")
+
+    def test_rollback_rejects_reserved_git_and_archive_paths_in_manifest(self) -> None:
+        for reserved_path in (".git/HEAD", "_archive/keep.txt"):
+            with self.subTest(path=reserved_path), tempfile.TemporaryDirectory() as tmp:
+                target = Path(tmp) / "reserved-guard"
+                target.mkdir()
+                write_text(target / "AGENTS.md", "# Original\n")
+                write_text(target / ".git" / "HEAD", "ref: refs/heads/main\n")
+                write_text(target / "_archive" / "keep.txt", "keep\n")
+
+                res_apply = run_harness("apply", str(target), "--yes")
+                self.assertEqual(res_apply.returncode, 0, res_apply.stderr or res_apply.stdout)
+
+                archive_dir = find_single_archive_dir(target)
+                manifest_path = archive_dir / "manifest.json"
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                manifest["newly_created"] = [reserved_path]
+                manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+                before = snapshot_tree(target, exclude_archive=True)
+                res_rb = run_harness("rollback", str(target))
+                self.assertEqual(res_rb.returncode, 1, f"expected refusal for {reserved_path}")
+                self.assertEqual(before, snapshot_tree(target, exclude_archive=True))
+                self.assertEqual((target / ".git" / "HEAD").read_text(encoding="utf-8"), "ref: refs/heads/main\n")
+                self.assertEqual((target / "_archive" / "keep.txt").read_text(encoding="utf-8"), "keep\n")
 
 
 class TestRepositoryReleaseReadiness(unittest.TestCase):

@@ -929,9 +929,13 @@ def run_verify(
             f_path = Path(dirpath) / fname
             f_rel = (rel_dir / fname).as_posix() if rel_dir != Path(".") else fname
 
-            if f_path.is_symlink() and not safe_is_within(f_path.resolve(), target_resolved):
-                failures.append(f"symlink file escapes target: {f_rel}")
-                continue
+            if f_path.is_symlink():
+                if not safe_is_within(f_path.resolve(), target_resolved):
+                    failures.append(f"symlink file escapes target: {f_rel}")
+                    continue
+                if not f_path.exists():
+                    failures.append(f"broken symlink: {f_rel}")
+                    continue
 
             # Forbidden .env / .env.* (except .env.example)
             if fname == ".env" or (fname.startswith(".env.") and fname != ".env.example"):
@@ -944,7 +948,14 @@ def run_verify(
             if not is_hygiene_target and f_path.suffix.lower() != ".md":
                 continue
 
-            text = f_path.read_text(encoding="utf-8", errors="replace")
+            if not f_path.exists() or not f_path.is_file():
+                continue
+
+            try:
+                text = f_path.read_text(encoding="utf-8", errors="replace")
+            except OSError as exc:
+                failures.append(f"cannot read file '{f_rel}': {exc}")
+                continue
 
             if is_hygiene_target:
                 hygiene_scanned += 1
@@ -1098,6 +1109,10 @@ def validate_manifest_rel_path(rel: Any, label: str) -> list[str]:
     parts = rel.split("/")
     if any(part in ("", ".", "..") for part in parts):
         raise ValueError(f"path traversal segment in {label} manifest path: {rel!r}")
+    if parts[0].lower() in {".git", "_archive"}:
+        raise ValueError(
+            f"protected path segment '{parts[0]}' not permitted in {label}: {rel!r}"
+        )
     return parts
 
 
