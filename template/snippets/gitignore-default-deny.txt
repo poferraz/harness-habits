@@ -1,0 +1,9 @@
+# --- harness-habits default-deny ---
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+_archive/
+.DS_Store
+# --- end harness-habits default-deny ---

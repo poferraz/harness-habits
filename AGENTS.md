@@ -14,7 +14,9 @@ Lightweight ICM agent harness distilling **Clouds Against Humanity's** Enterpris
 | [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md) | Top 3 risks, mitigations, and explicitly accepted trade-offs |
 | [docs/RUNBOOK.md](docs/RUNBOOK.md) | Bootstrap, verify, reset/rotate, and archive-first rollback |
 | [docs/LESSONS.md](docs/LESSONS.md) | Blameless append-only lessons log |
-| [stages/00_bootstrap/CONTEXT.md](stages/00_bootstrap/CONTEXT.md) | Active/completed Stage 0 bootstrap contract and `check.md` receipt |
+| [stages/00_bootstrap/CONTEXT.md](stages/00_bootstrap/CONTEXT.md) | Completed Stage 0 bootstrap contract and `check.md` receipt |
+| [stages/01_template/CONTEXT.md](stages/01_template/CONTEXT.md) | Stage 1 template distillation contract and `check.md` receipt |
+| `template/` | Distilled 7-file core payload, `.gitignore` snippet, and opt-in GitHub pack |
 | `assets/` | Light/dark README banners and social preview |
 | `.github/` | CI, `release-please`, OpenSSF Scorecard, and issue forms |
 
