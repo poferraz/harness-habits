@@ -29,3 +29,8 @@ jobs:
           print("ok: skill and community files verified")
           PY
 
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Run self-verification
+        run: python3 tools/harness.py verify .

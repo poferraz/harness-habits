@@ -1,4 +1,4 @@
-"""Black-box acceptance tests for tools/harness.py (Stages 02 & 03)."""
+"""Black-box acceptance tests for tools/harness.py (Stages 02-04)."""
 
 from __future__ import annotations
 
@@ -780,6 +780,55 @@ class TestApplyAndRollbackCommands(unittest.TestCase):
                 self.assertEqual(before, snapshot_tree(target, exclude_archive=True))
                 self.assertEqual(outside_secret.read_text(encoding="utf-8"), "keep-me\n")
                 self.assertEqual((outside_dir / "victim.md").read_text(encoding="utf-8"), "victim\n")
+
+
+class TestRepositoryReleaseReadiness(unittest.TestCase):
+    EXPECTED_STAGES = (
+        "00_bootstrap",
+        "01_template",
+        "02_cli-plan-verify",
+        "03_brand-and-apply",
+        "04_release",
+    )
+
+    def test_agents_md_within_line_budget(self) -> None:
+        agents = REPO_ROOT / "AGENTS.md"
+        self.assertTrue(agents.is_file())
+        lines = agents.read_text(encoding="utf-8").splitlines()
+        self.assertLessEqual(len(lines), 60, f"AGENTS.md has {len(lines)} lines (> 60)")
+
+    def test_skill_md_retains_required_frontmatter(self) -> None:
+        skill = REPO_ROOT / "SKILL.md"
+        self.assertTrue(skill.is_file())
+        text = skill.read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("---\n"), "SKILL.md must start with YAML frontmatter")
+        end = text.find("\n---", 3)
+        self.assertNotEqual(end, -1, "SKILL.md missing closing frontmatter delimiter")
+        fm: dict[str, str] = {}
+        for line in text[4:end].splitlines():
+            if ":" in line and not line.lstrip().startswith("#"):
+                k, v = line.split(":", 1)
+                fm[k.strip()] = v.strip().strip("\"'")
+        for key in ("name", "description", "license"):
+            self.assertTrue(fm.get(key), f"SKILL.md frontmatter missing non-empty '{key}'")
+
+    def test_ci_workflow_runs_unittest_and_harness_verify(self) -> None:
+        ci = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+        self.assertTrue(ci.is_file())
+        text = ci.read_text(encoding="utf-8")
+        self.assertIn("python3 -m unittest discover -s tests", text)
+        self.assertIn("python3 tools/harness.py verify .", text)
+
+    def test_all_stages_have_context_and_passing_check_receipts(self) -> None:
+        for stage in self.EXPECTED_STAGES:
+            with self.subTest(stage=stage):
+                stage_dir = REPO_ROOT / "stages" / stage
+                ctx = stage_dir / "CONTEXT.md"
+                chk = stage_dir / "check.md"
+                self.assertTrue(ctx.is_file(), f"missing {ctx}")
+                self.assertTrue(chk.is_file(), f"missing {chk}")
+                first_line = chk.read_text(encoding="utf-8").splitlines()[:1] or [""]
+                self.assertEqual(first_line[0].strip(), "pass", f"{chk} line 1 is not 'pass'")
 
 
 if __name__ == "__main__":

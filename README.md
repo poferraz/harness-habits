@@ -12,9 +12,48 @@
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/poferraz/harness-habits/badge)](https://scorecard.dev/viewer/?uri=github.com/poferraz/harness-habits)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**Distilling Clouds Against Humanity's Enterprise Engineering Habits into a lightweight ICM agent harness with an archive-first grill gate.**
+**Distilling [ChiefGyk3D/Clouds-Against-Humanity](https://github.com/ChiefGyk3D/Clouds-Against-Humanity)'s Enterprise Engineering Habits into a lightweight ICM agent harness with an archive-first grill gate.**
 
-Built on [ChiefGyk3D/Clouds-Against-Humanity](https://github.com/ChiefGyk3D/Clouds-Against-Humanity/blob/main/docs/wiki/Enterprise-Engineering-Habits.md) (`Apache-2.0`) and [ICM (`arXiv:2603.16021`)](https://arxiv.org/abs/2603.16021) (`MIT`). See [CREDITS.md](CREDITS.md).
+> **Primary Attribution:** The 10 engineering habits in `harness-habits` come from [`docs/wiki/Enterprise-Engineering-Habits.md`](https://github.com/ChiefGyk3D/Clouds-Against-Humanity/blob/main/docs/wiki/Enterprise-Engineering-Habits.md) in **ChiefGyk3D/Clouds-Against-Humanity** (`Apache-2.0`), paired with **Interpretable Context Methodology / ICM** ([`arXiv:2603.16021`](https://arxiv.org/abs/2603.16021), `MIT`). See [CREDITS.md](CREDITS.md) for full licenses and citations.
+
+---
+
+## 60-Second Quickstart
+
+Zero third-party runtime dependencies — requires only Python `3.11+` standard library.
+
+### Option A: Local CLI (`tools/harness.py`)
+
+```bash
+# 1. Read-only preview: detect existing files, case-fold collisions, and Grill-Me choices
+python3 tools/harness.py plan <target-repo>
+
+# 2. Archive-first install (backs up replaced/appended files with SHA-256 before writing)
+python3 tools/harness.py apply <target-repo>
+
+# 3. Read-only ICM walk test (line cap, exact-case links, cold-start tokens, hygiene)
+python3 tools/harness.py verify <target-repo>
+
+# 4. SHA-256 verified restore from _archive/ (keeps _archive/ intact)
+python3 tools/harness.py rollback <target-repo>
+```
+
+### Option B: Agent Skill (`SKILL.md` Grill-Me Wrapper)
+
+Install the skill for your coding agent, then ask it to run the [SKILL.md](SKILL.md) workflow on a repository:
+
+```bash
+# Skills CLI
+npx skills add poferraz/harness-habits
+
+# Or direct clone (Antigravity, Codex, Gemini CLI)
+git clone https://github.com/poferraz/harness-habits.git ~/.agents/skills/harness-habits
+
+# Or Claude Code
+git clone https://github.com/poferraz/harness-habits.git ~/.claude/skills/harness-habits
+```
+
+The agent runs `plan` first, walks you through the numbered Grill-Me defaults (project identity, 1-line `CLAUDE.md`/`GEMINI.md` pointers, optional `--github-pack`, `.gitignore` default-deny), waits for your confirmation, runs archive-first `apply --yes`, and confirms with `verify`.
 
 ---
 
@@ -32,52 +71,27 @@ Built on [ChiefGyk3D/Clouds-Against-Humanity](https://github.com/ChiefGyk3D/Clou
 
 ---
 
-## Quickstart
+## Safety & Archive-First Overview
 
-### Install via Skills CLI
-
-```bash
-npx skills add poferraz/harness-habits
-```
-
-### Direct Clone (Antigravity, Codex, Gemini CLI, Claude Code)
-
-```bash
-# Antigravity, Codex, Gemini CLI
-git clone https://github.com/poferraz/harness-habits.git ~/.agents/skills/harness-habits
-
-# Claude Code
-git clone https://github.com/poferraz/harness-habits.git ~/.claude/skills/harness-habits
-```
-
-### Local CLI (`tools/harness.py`)
-
-```bash
-# 1. Read-only impact plan and Grill-Me prompts
-python3 tools/harness.py plan /path/to/repo
-
-# 2. Archive-first install (prompts unless --yes is passed)
-python3 tools/harness.py apply /path/to/repo
-
-# 3. Read-only ICM walk test and hygiene check
-python3 tools/harness.py verify /path/to/repo
-
-# 4. SHA-256 verified restore from _archive/
-python3 tools/harness.py rollback /path/to/repo
-```
+- **Strict separation of duties (Habits #2 & #4):** Read-only `plan` and `verify` never mutate target repositories; mutating `apply` blocks on collisions or symlinks and aborts cleanly unless explicitly confirmed.
+- **Zero hard deletes:** Every replaced or appended file is copied to `_archive/pre-harness-<timestamp>/files/` with SHA-256 verification and `manifest.json` before any target file is written.
+- **Cross-platform collision & escape guards:** `plan` catches case-folded mismatches (e.g., `context.md` vs `CONTEXT.md`, `Docs` vs `docs`) and symlink conflicts; `rollback` rejects path traversal and tampered backups before restoring.
+- **Hygiene & untrusted-repo perimeter:** `verify` rejects `.env*` secrets, local home paths, `file:` URIs, private key blocks, and unrendered template markers; [SKILL.md](SKILL.md) treats inspected target files as untrusted data, never commands.
 
 ---
 
-## Repository Structure
+## Documentation & Repository Structure
 
+- [SKILL.md](SKILL.md) — Agent skill entrypoint and interactive Grill-Me install gate
 - [CREDITS.md](CREDITS.md) — Upstream attribution and licenses (`Apache-2.0` + `MIT`)
 - [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md) — Top 3 risks, mitigations, and accepted trade-offs
 - [docs/RUNBOOK.md](docs/RUNBOOK.md) — Bootstrap, verify, rotate, and archive-first rollback
+- [docs/LESSONS.md](docs/LESSONS.md) — Blameless append-only lessons log
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Local development and Conventional Commits workflow
 - [SECURITY.md](SECURITY.md) — Private vulnerability reporting
 - [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) — Community standards
 - [docs/README.md](docs/README.md) — Documentation index
-- [.github/workflows/](.github/workflows/ci.yml) — CI, `release-please` SemVer releases, and OpenSSF Scorecard
+- [.github/workflows/](.github/workflows/ci.yml) — CI (`unittest` + self-verify), `release-please`, and OpenSSF Scorecard
 
 ---
 

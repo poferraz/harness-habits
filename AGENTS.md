@@ -11,13 +11,18 @@ Lightweight ICM agent harness distilling **Clouds Against Humanity's** Enterpris
 | [CONTEXT.md](CONTEXT.md) | L1 origin/credit statement, pipeline map, and stage status |
 | [CREDITS.md](CREDITS.md) | Full upstream attribution and licenses |
 | [SKILL.md](SKILL.md) | Agent skill entrypoint (companion wrapper for Grill-Me installs) |
+| [tools/harness.py](tools/harness.py) | Zero-dep stdlib CLI (`plan`, `verify`, `apply`, `rollback`) |
+| [tests/test_harness.py](tests/test_harness.py) | `unittest` suite covering plan, verify, apply, and rollback |
 | [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md) | Top 3 risks, mitigations, and explicitly accepted trade-offs |
 | [docs/RUNBOOK.md](docs/RUNBOOK.md) | Bootstrap, verify, reset/rotate, and archive-first rollback |
 | [docs/LESSONS.md](docs/LESSONS.md) | Blameless append-only lessons log |
-| [stages/00_bootstrap/CONTEXT.md](stages/00_bootstrap/CONTEXT.md) | Completed Stage 0 bootstrap contract and `check.md` receipt |
+| [stages/00_bootstrap/CONTEXT.md](stages/00_bootstrap/CONTEXT.md) | Stage 0 bootstrap contract and `check.md` receipt |
 | [stages/01_template/CONTEXT.md](stages/01_template/CONTEXT.md) | Stage 1 template distillation contract and `check.md` receipt |
+| [stages/02_cli-plan-verify/CONTEXT.md](stages/02_cli-plan-verify/CONTEXT.md) | Stage 2 read-only `plan`/`verify` contract and `check.md` receipt |
+| [stages/03_brand-and-apply/CONTEXT.md](stages/03_brand-and-apply/CONTEXT.md) | Stage 3 `apply`/`rollback`, `SKILL.md`, and README branding receipt |
+| [stages/04_release/CONTEXT.md](stages/04_release/CONTEXT.md) | Stage 4 release readiness, CI wiring, and pre-push approval gate |
 | `template/` | Distilled 7-file core payload, `.gitignore` snippet, and opt-in GitHub pack |
-| `assets/` | Light/dark README banners and social preview |
+| `assets/` | Top mark, habit-loop diagram, light/dark banners, and social preview |
 | `.github/` | CI, `release-please`, OpenSSF Scorecard, and issue forms |
 
 ## Core Operating Rules

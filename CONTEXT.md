@@ -22,7 +22,7 @@ Each stage runs inside its own contract, ends at a read-only check (`check.md`),
 | [01_template](stages/01_template/CONTEXT.md) | Done | Distill the 10 habits + ICM primitives into an ultra-lightweight `template/` payload | [pass](stages/01_template/check.md) (`7` core files, `1,030` est. tokens) |
 | [02_cli-plan-verify](stages/02_cli-plan-verify/CONTEXT.md) | Done | Implement read-only `plan` (with case-fold check) and `verify` in `tools/harness.py` | [pass](stages/02_cli-plan-verify/check.md) (`17` unit tests, `42+` links, `verify_repo.py` pass) |
 | [03_brand-and-apply](stages/03_brand-and-apply/CONTEXT.md) | Done | Implement archive-first `apply`/`rollback`, `SKILL.md` Grill-Me wrapper, **plus deferred README branding (Nano Banana simple icon/headline at top + optional mid-page SVG)** | [pass](stages/03_brand-and-apply/check.md) (`21` unit tests, visual check, `verify_repo.py` pass) |
-| `04_release` | Active | Finalize `README.md`, social preview guidance, and pre-push approval gate | `verify_repo.py` pass + explicit user approval to publish |
+| [04_release](stages/04_release/CONTEXT.md) | Done | Finalize `README.md`, social preview guidance, and pre-push approval gate | [pass](stages/04_release/check.md) (`CI` wired, `verify .` + `verify_repo.py` pass) |
 
 ## Key Safety References
 

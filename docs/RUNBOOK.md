@@ -5,7 +5,7 @@ Written before we need it (Habit #7): bootstrap, verify, reset/rotate, and rollb
 ## 1. Bootstrap (Local Prerequisites)
 
 Requirements:
-- Python `3.11+` (stdlib only for verification and future CLI)
+- Python `3.11+` (stdlib only for the CLI and verification suite)
 - Git
 - Optional for updating the repo scaffold: `uv` / `uvx` (runs Copier without global installs)
 - Optional for GitHub release/SEO checks: authenticated `gh` CLI
@@ -23,11 +23,18 @@ Run from repository root:
 # 1. Confirm L0 routing file stays under 60 lines
 wc -l AGENTS.md CONTEXT.md
 
-# 2. Verify repo structure, hygiene, and contrast with repo-factory's outside judge
+# 2. Run the unit test suite
+python3 -m unittest discover -s tests -v
+
+# 3. Run the read-only ICM walk test and hygiene scan (optionally add --check-out <path>)
+python3 tools/harness.py verify .
+
+# 4. Preview changes against a target repo without writing (read-only Grill-Me plan)
+python3 tools/harness.py plan <target>
+
+# 5. Verify repo structure, hygiene, and contrast with repo-factory's outside judge
 python3 -I <path-to-repo-factory>/_tools/verify_repo.py .
 ```
-
-Stage 2/3 (upcoming): `python3 tools/harness.py verify .` will perform the ICM walk test and write a dated `check.md` receipt.
 
 ## 3. Reset / Rotate
 
@@ -38,4 +45,11 @@ Stage 2/3 (upcoming): `python3 tools/harness.py verify .` will perform the ICM w
 
 - **Uncommitted changes:** `git status` to inspect, then `git restore <file>` for files you want to discard.
 - **Committed changes:** Prefer `git revert <commit>` over force-pushing `main`.
-- **Target repos installed via Stage 3 `harness.py` (upcoming):** Run `python3 tools/harness.py rollback <target>` or restore directly from `_archive/pre-harness-<timestamp>/`.
+- **Target repos installed via `tools/harness.py apply <target>`:**
+  ```bash
+  # Preview restoration and cleanup without touching disk
+  python3 tools/harness.py rollback <target> --dry-run
+
+  # Restore backed-up originals (SHA-256 verified) and remove newly created files; keeps _archive/ intact
+  python3 tools/harness.py rollback <target>
+  ```
