@@ -1,0 +1,30 @@
+# Credits & Attribution
+
+`harness-habits` is a lightweight wrapper and distillation built on the foundational work of others. Primary credit for the engineering habits belongs to **Clouds Against Humanity**.
+
+## 1. Primary Source — Enterprise Engineering Habits
+
+- **Project:** [ChiefGyk3D/Clouds-Against-Humanity](https://github.com/ChiefGyk3D/Clouds-Against-Humanity)
+- **Specific Document:** [`docs/wiki/Enterprise-Engineering-Habits.md`](https://github.com/ChiefGyk3D/Clouds-Against-Humanity/blob/main/docs/wiki/Enterprise-Engineering-Habits.md)
+- **License:** Apache License 2.0 (with `NOTICE`)
+- **What we draw from it:** All 10 core engineering habits distilled here in original wording — everything-is-code & review, separation of duties (checker ≠ changer), least privilege, default deny & protect before creation, written threat model with accepted risks, numbered stage gates, runbooks written before needed, blameless post-mortems, verify-then-record with dates, and defaulting to boring/open/replaceable tools.
+
+No cloud infrastructure code (OpenTofu, Spacelift, Twingate modules) from `Clouds-Against-Humanity` is copied or redistributed in this repository; `harness-habits` distills the concepts into a lightweight, tool-agnostic agent harness.
+
+## 2. Context Architecture — ICM (Interpretable Context Methodology)
+
+- **Paper / Method:** Van Clief & McDermott, *Interpretable Context Methodology* (`arXiv:2603.16021`)
+- **License:** MIT License
+- **What we draw from it:** Five-layer context hierarchy (`AGENTS.md` L0 entry, L1 `CONTEXT.md`, L2 stage contracts, L3 factory references, L4 product artifacts), numbered stages, `check.md` stop gates, archive-first hygiene, one home per fact, and the cold-start walk test.
+
+## 3. Repository Scaffolding & Open-Source Tooling
+
+- **Repo Factory (`poferraz/repo-factory`, MIT):** 5-stage ICM pipeline conventions, `SKILL.md` flavor structure, and outside-judge verifier (`verify_repo.py`).
+- **Copier** (`copier`, MIT): Deterministic template stamping and `.copier-answers.yml` updates.
+- **Google `release-please`** (`googleapis/release-please`, Apache-2.0): Conventional Commits to SemVer tags and changelogs.
+- **OpenSSF Scorecard** (`ossf/scorecard`, Apache-2.0): Automated repository security checks with `permissions: read-all`.
+- **Contributor Covenant 2.1** (CC BY 4.0): Code of Conduct baseline.
+
+## 4. Interactive Confirmation Pattern
+
+- **Frontier Grill Pattern (`grilling`):** Numbered decision-tree rounds with recommended defaults where a simple "yes" accepts the default before any destructive or multi-file change.

@@ -1,0 +1,19 @@
+# Changes here will be overwritten by Copier; NEVER EDIT MANUALLY
+_src_path: _shared/copier-template
+owner: poferraz
+repo_slug: harness-habits
+display_name: Harness Habits
+tagline: Distilling Clouds Against Humanity's Enterprise Engineering Habits into a
+    lightweight ICM agent harness with an archive-first grill gate.
+description: Distilling Clouds Against Humanity's Enterprise Engineering Habits into
+    a lightweight ICM agent harness with an archive-first install gate.
+flavor: agent-skill
+brand_preset: swiss-proof
+license_type: MIT
+author_name: Paulo Ferraz
+year: '2026'
+initial_version: 0.1.0
+package_name: harness-habits
+topics_csv: ai-agents,agent-skills,icm,engineering-habits,developer-tools,guardrails,workflow-automation,open-source
+enable_oidc_publish: false
+enable_ghcr: false

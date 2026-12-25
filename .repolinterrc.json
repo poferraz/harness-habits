@@ -1,0 +1,15 @@
+{
+  "axioms": {
+    "linguist": "ignore",
+    "licensee": "ignore"
+  },
+  "rules": {
+    "readme-file-exists": ["error", { "file-existence": { "globsAny": ["README.md"] } }],
+    "license-file-exists": ["error", { "file-existence": { "globsAny": ["LICENSE", "LICENSE.md"] } }],
+    "contributing-file-exists": ["error", { "file-existence": { "globsAny": ["CONTRIBUTING.md"] } }],
+    "code-of-conduct-file-exists": ["error", { "file-existence": { "globsAny": ["CODE_OF_CONDUCT.md"] } }],
+    "security-file-exists": ["error", { "file-existence": { "globsAny": ["SECURITY.md"] } }],
+    "issue-template-exists": ["warning", { "file-existence": { "globsAny": [".github/ISSUE_TEMPLATE/*.yml"] } }],
+    "pull-request-template-exists": ["warning", { "file-existence": { "globsAny": [".github/PULL_REQUEST_TEMPLATE.md"] } }]
+  }
+}
