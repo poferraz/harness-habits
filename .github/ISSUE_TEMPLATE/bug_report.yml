@@ -5,7 +5,9 @@ labels: ["bug", "triage"]
 body:
   - type: markdown
     attributes:
-      value: Thank you for taking the time to report a bug.
+      value: |
+        Thank you for reporting a bug.
+        **Redaction-first notice:** Never paste API keys, tokens, `.env` contents, private URLs, or local OS paths/usernames. For screenshots, crop URL bars/usernames and use **solid-box redactions only** (never blur).
   - type: textarea
     id: summary
     attributes:
@@ -17,7 +19,7 @@ body:
     id: repro
     attributes:
       label: Steps to reproduce
-      description: Minimal commands, inputs, or code to reproduce the behavior.
+      description: Minimal commands, inputs, or code to reproduce the behavior (sanitize any local paths).
     validations:
       required: true
   - type: input
@@ -31,6 +33,13 @@ body:
     id: environment
     attributes:
       label: Environment
-      description: OS, runtime version, and relevant tool versions.
+      description: OS, Python version, and relevant tool versions (no local machine usernames or home paths).
     validations:
       required: false
+  - type: checkboxes
+    id: redaction_check
+    attributes:
+      label: Safety & Redaction Check
+      options:
+        - label: I stripped all tokens, `.env` values, private URLs, and local OS paths/usernames, and used solid-box redactions only (no blur) on any screenshots.
+          required: true

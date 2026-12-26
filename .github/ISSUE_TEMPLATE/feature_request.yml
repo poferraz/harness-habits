@@ -3,6 +3,10 @@ description: Propose an improvement or capability for Harness Habits.
 title: "[Feat]: "
 labels: ["enhancement"]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        **Redaction-first notice:** Do not include tokens, `.env` contents, private URLs, or local OS paths/usernames. Crop URL bars/usernames in screenshots and use **solid-box redactions only** (never blur).
   - type: textarea
     id: problem
     attributes:
@@ -14,7 +18,7 @@ body:
     id: proposal
     attributes:
       label: Proposed solution
-      description: Describe the behavior, API, or structure you have in mind.
+      description: Describe the behavior, CLI flag, or structure you have in mind.
     validations:
       required: true
   - type: textarea
@@ -24,3 +28,10 @@ body:
       description: Other approaches or workarounds you evaluated.
     validations:
       required: false
+  - type: checkboxes
+    id: redaction_check
+    attributes:
+      label: Safety & Redaction Check
+      options:
+        - label: I stripped all tokens, `.env` values, private URLs, and local OS paths/usernames, and used solid-box redactions only (no blur) on any screenshots.
+          required: true

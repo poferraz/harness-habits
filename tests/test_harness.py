@@ -6,6 +6,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -856,8 +857,10 @@ class TestRepositoryReleaseReadiness(unittest.TestCase):
         ci = REPO_ROOT / ".github" / "workflows" / "ci.yml"
         self.assertTrue(ci.is_file())
         text = ci.read_text(encoding="utf-8")
-        self.assertIn("python3 -m unittest discover -s tests", text)
-        self.assertIn("python3 tools/harness.py verify .", text)
+        self.assertRegex(text, r"(?m)^permissions:\s*\{\}\s*$")
+        self.assertRegex(text, r"(?m)^concurrency:\s*$")
+        self.assertIn("python3 -I -m unittest discover -s tests", text)
+        self.assertIn("python3 -I tools/harness.py verify . --strict-placeholders", text)
 
     def test_all_stages_have_context_and_passing_check_receipts(self) -> None:
         for stage in self.EXPECTED_STAGES:
@@ -869,6 +872,159 @@ class TestRepositoryReleaseReadiness(unittest.TestCase):
                 self.assertTrue(chk.is_file(), f"missing {chk}")
                 first_line = chk.read_text(encoding="utf-8").splitlines()[:1] or [""]
                 self.assertEqual(first_line[0].strip(), "pass", f"{chk} line 1 is not 'pass'")
+
+
+class TestBundleDSupplyChainHardening(unittest.TestCase):
+    WORKFLOW_FILES = (
+        REPO_ROOT / ".github" / "workflows" / "ci.yml",
+        REPO_ROOT / ".github" / "workflows" / "scorecard.yml",
+        REPO_ROOT / ".github" / "workflows" / "release-please.yml",
+        REPO_ROOT / "template" / "github-pack" / ".github" / "workflows" / "scorecard.yml",
+    )
+
+    def test_workflows_pin_shas_least_privilege_timeouts_and_checkout_creds(self) -> None:
+        discovered = sorted(
+            list((REPO_ROOT / ".github" / "workflows").glob("*.yml"))
+            + list((REPO_ROOT / "template" / "github-pack" / ".github" / "workflows").glob("*.yml"))
+        )
+        self.assertEqual(discovered, sorted(self.WORKFLOW_FILES))
+
+        total_uses = 0
+        total_checkouts = 0
+        sha_pin_re = re.compile(r"^[^@\s]+@[0-9a-f]{40}\s+#\s+v\d")
+
+        for wf in discovered:
+            with self.subTest(workflow=str(wf.relative_to(REPO_ROOT))):
+                text = wf.read_text(encoding="utf-8")
+                lines = text.splitlines()
+
+                # Top-level permissions: {}
+                self.assertRegex(text, r"(?m)^permissions:\s*\{\}\s*$")
+
+                # Every job under jobs: must declare timeout-minutes
+                in_jobs = False
+                job_blocks: list[tuple[str, list[str]]] = []
+                cur_job: str | None = None
+                cur_lines: list[str] = []
+                for line in lines:
+                    if re.match(r"^jobs:\s*$", line):
+                        in_jobs = True
+                        continue
+                    if in_jobs:
+                        if line and not line.startswith(" ") and not line.startswith("#"):
+                            break
+                        m_job = re.match(r"^  ([A-Za-z0-9_-]+):\s*$", line)
+                        if m_job:
+                            if cur_job is not None:
+                                job_blocks.append((cur_job, cur_lines))
+                            cur_job = m_job.group(1)
+                            cur_lines = []
+                        elif cur_job is not None:
+                            cur_lines.append(line)
+                if cur_job is not None:
+                    job_blocks.append((cur_job, cur_lines))
+
+                self.assertGreaterEqual(len(job_blocks), 1, f"{wf} has no parsed jobs")
+                for job_name, jlines in job_blocks:
+                    self.assertTrue(
+                        any(re.match(r"^\s{4}timeout-minutes:\s*\d+\s*$", jl) for jl in jlines),
+                        f"{wf} job '{job_name}' missing timeout-minutes",
+                    )
+
+                # Every uses: line must be pinned to a 40-char hex SHA with a # v... tag comment
+                for idx, line in enumerate(lines):
+                    m_uses = re.match(r"^\s*(?:-\s+)?uses:\s*(.+?)\s*$", line)
+                    if not m_uses:
+                        continue
+                    total_uses += 1
+                    uses_val = m_uses.group(1)
+                    self.assertRegex(
+                        uses_val,
+                        sha_pin_re,
+                        f"{wf}:{idx + 1} uses mutable/uncommented ref: {uses_val!r}",
+                    )
+                    if uses_val.startswith("actions/checkout@"):
+                        total_checkouts += 1
+                        uses_indent = len(line) - len(line.lstrip(" "))
+                        step_indent = uses_indent - 2 if line.lstrip(" ").startswith("- ") else uses_indent
+                        step_block: list[str] = []
+                        for follow in lines[idx + 1 :]:
+                            if follow.strip() and not follow.lstrip().startswith("#"):
+                                f_indent = len(follow) - len(follow.lstrip(" "))
+                                if f_indent < step_indent or (
+                                    f_indent == step_indent and follow.lstrip(" ").startswith("- ")
+                                ):
+                                    break
+                            step_block.append(follow)
+                        self.assertTrue(
+                            any(re.search(r"\bpersist-credentials:\s*false\b", s) for s in step_block),
+                            f"{wf}:{idx + 1} actions/checkout missing 'persist-credentials: false'",
+                        )
+
+        self.assertGreaterEqual(total_uses, 6)
+        self.assertGreaterEqual(total_checkouts, 3)
+
+    def test_dependabot_configs_define_7_day_cooldown_and_groups(self) -> None:
+        configs = (
+            REPO_ROOT / ".github" / "dependabot.yml",
+            REPO_ROOT / "template" / "github-pack" / ".github" / "dependabot.yml",
+        )
+        for cfg in configs:
+            with self.subTest(config=str(cfg.relative_to(REPO_ROOT))):
+                self.assertTrue(cfg.is_file())
+                text = cfg.read_text(encoding="utf-8")
+                self.assertRegex(text, r"(?ms)^\s+cooldown:\s*\n\s+default-days:\s*7\b")
+                self.assertRegex(text, r"(?m)^\s+groups:\s*$")
+
+    def test_skill_md_and_plan_grill_prompt_3_warn_scorecard_requires_public_repo(self) -> None:
+        skill_text = (REPO_ROOT / "SKILL.md").read_text(encoding="utf-8")
+        self.assertRegex(
+            skill_text,
+            r"(?is)scorecard\.yml.*?\bpublic\b.*?GitHub repository",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "repo"
+            target.mkdir()
+            res = run_harness("plan", str(target), "--github-pack", "--json")
+            self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
+            payload = json.loads(res.stdout)
+            prompts = {p["number"]: p for p in payload["grill_prompts"]}
+            self.assertIn(3, prompts)
+            q3 = prompts[3]["question"]
+            self.assertIn("scorecard.yml", q3)
+            self.assertRegex(q3, r"(?i)\bpublic\b")
+
+    def test_pr_and_issue_templates_enforce_atlas_redaction_and_not_verified(self) -> None:
+        pr_templates = (
+            REPO_ROOT / ".github" / "PULL_REQUEST_TEMPLATE.md",
+            REPO_ROOT / "template" / "github-pack" / ".github" / "PULL_REQUEST_TEMPLATE.md",
+        )
+        for tpl in pr_templates:
+            with self.subTest(template=str(tpl.relative_to(REPO_ROOT))):
+                self.assertTrue(tpl.is_file())
+                text = tpl.read_text(encoding="utf-8")
+                self.assertIn("MITRE ATLAS High-Scrutiny Review", text)
+                self.assertRegex(text, r"(?i)solid-box")
+                self.assertRegex(text, r"(?i)never blur")
+                self.assertIn("## Not Verified / Residual Gaps", text)
+
+        issue_forms = sorted(
+            p for p in (REPO_ROOT / ".github" / "ISSUE_TEMPLATE").glob("*.yml") if p.name != "config.yml"
+        )
+        self.assertGreaterEqual(len(issue_forms), 2)
+        for form in issue_forms:
+            with self.subTest(issue_form=str(form.relative_to(REPO_ROOT))):
+                text = form.read_text(encoding="utf-8")
+                self.assertRegex(text, r"(?i)redaction-first")
+                self.assertRegex(text, r"(?i)solid-box")
+                self.assertRegex(text, r"(?i)never blur")
+
+        config_yml = REPO_ROOT / ".github" / "ISSUE_TEMPLATE" / "config.yml"
+        self.assertTrue(config_yml.is_file())
+        cfg_text = config_yml.read_text(encoding="utf-8")
+        self.assertRegex(cfg_text, r"(?m)^blank_issues_enabled:\s*false\s*$")
+        self.assertIn("SECURITY.md", cfg_text)
 
 
 if __name__ == "__main__":

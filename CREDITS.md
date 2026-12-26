@@ -23,6 +23,7 @@ No cloud infrastructure code (OpenTofu, Spacelift, Twingate modules) from `Cloud
 - **Copier** (`copier`, MIT): Deterministic template stamping and `.copier-answers.yml` updates.
 - **Google `release-please`** (`googleapis/release-please`, Apache-2.0): Conventional Commits to SemVer tags and changelogs.
 - **OpenSSF Scorecard** (`ossf/scorecard`, Apache-2.0): Automated repository security checks with `permissions: read-all`.
+- **Git Your Ship Together (`ChiefGyk3D/git-your-ship-together`, Apache-2.0 with `NOTICE`):** Conceptual patterns for SHA-pinned GitHub Actions workflows, Dependabot cooldown windows, and MITRE ATLAS / redaction-first PR and issue hygiene.
 - **Contributor Covenant 2.1** (CC BY 4.0): Code of Conduct baseline.
 
 ## 4. Interactive Confirmation Pattern
