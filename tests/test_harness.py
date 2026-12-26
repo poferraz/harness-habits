@@ -2874,5 +2874,117 @@ class TestBundleCEpistemicTemplates(unittest.TestCase):
                 )
 
 
+class TestBundleEMultiAgentPlaybook(unittest.TestCase):
+    @staticmethod
+    def _run_isolated(
+        *args: str, cwd: Path | None = None, stdin_text: str | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-I", str(HARNESS_PY), *args],
+            cwd=str(cwd or REPO_ROOT),
+            input=stdin_text,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_playbook_exists_and_covers_all_six_required_rules(self) -> None:
+        playbook = REPO_ROOT / "docs" / "MULTI-AGENT-PLAYBOOK.md"
+        self.assertTrue(playbook.is_file(), "missing docs/MULTI-AGENT-PLAYBOOK.md")
+        text = playbook.read_text(encoding="utf-8")
+
+        # Opt-in L3 +0 cold-start framing
+        self.assertIn("+0", text)
+        self.assertRegex(text, r"(?i)opt-in\s+L3")
+
+        # Rule 1: Author != Reviewer (fresh context, no author transcript)
+        self.assertIn("Author != Reviewer", text)
+        self.assertRegex(text, r"(?i)fresh\s+(?:context|reviewer)")
+        self.assertRegex(text, r"(?i)never pass.*reasoning transcript|never share author transcripts")
+
+        # Rule 2: SELF-REVIEW disclosure
+        self.assertIn("SELF-REVIEW", text)
+        self.assertRegex(text, r"(?i)check\.md")
+
+        # Rule 3: 3-round review cap -> fresh-agent surface simplification
+        self.assertRegex(text, r"(?i)3[-\s]round|3 rounds")
+        self.assertRegex(text, r"(?i)surface[- ]simplif|simplifying unnecessary surface")
+
+        # Rule 4: Revert-proof + Spec > Tests
+        self.assertIn("Spec > Tests", text)
+        self.assertRegex(text, r"(?i)revert-proof")
+        self.assertRegex(text, r"(?i)temporarily revert")
+        self.assertRegex(text, r"(?i)never weaken tests")
+
+        # Rule 5: Deterministic counting vs model prose
+        self.assertIn("Code Counts, Model Writes Prose", text)
+        self.assertRegex(text, r"(?i)deterministic")
+        self.assertIn("python3 -I tools/harness.py verify . --strict-placeholders", text)
+
+        # Rule 6: Fail-closed hook JSON output
+        self.assertRegex(text, r"(?i)fail-closed")
+        self.assertIn("exit 0", text)
+        self.assertRegex(text, r'"decision"\s*:\s*"deny"')
+        self.assertRegex(text, r"(?i)failed open")
+
+    def test_docs_and_readme_link_playbook_and_preserve_branding(self) -> None:
+        docs_readme = (REPO_ROOT / "docs" / "README.md").read_text(encoding="utf-8")
+        self.assertIn("(MULTI-AGENT-PLAYBOOK.md)", docs_readme)
+
+        root_readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("(docs/MULTI-AGENT-PLAYBOOK.md)", root_readme)
+        self.assertIn("<picture>", root_readme)
+        self.assertIn("assets/harness-mark.png", root_readme)
+        self.assertIn("assets/habit-loop.svg", root_readme)
+
+    def test_credits_attributes_bundle_e_sources_as_apache_2(self) -> None:
+        credits_text = (REPO_ROOT / "CREDITS.md").read_text(encoding="utf-8")
+        for repo_name in (
+            "department-of-internal-arguments",
+            "scrum-around-and-find-out",
+        ):
+            with self.subTest(source=repo_name):
+                self.assertRegex(
+                    credits_text,
+                    rf"(?i){re.escape(repo_name)}.*?Apache-2\.0",
+                )
+
+    def test_zero_default_cold_start_token_impact(self) -> None:
+        res = self._run_isolated(
+            "verify", ".", "--strict-placeholders", "--json"
+        )
+        self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
+        payload = json.loads(res.stdout)
+        self.assertEqual(payload["status"], "pass")
+        self.assertLessEqual(payload["agents_lines"], 60)
+        self.assertLessEqual(
+            payload["cold_start_tokens"],
+            1837,
+            f"Bundle E increased cold-start tokens above main baseline 1837: {payload['cold_start_tokens']}",
+        )
+
+        # Confirm template/core/ cold-start stays <= 1250 est. tokens and default cold-start files do not load playbook
+        core_dir = REPO_ROOT / "template" / "core"
+        core_chars = (
+            len((core_dir / "AGENTS.md").read_text(encoding="utf-8"))
+            + len((core_dir / "CONTEXT.md").read_text(encoding="utf-8"))
+            + len((core_dir / "stages" / "00_bootstrap" / "CONTEXT.md").read_text(encoding="utf-8"))
+        )
+        self.assertLessEqual((core_chars + 3) // 4, 1250)
+
+        for cold_file in (
+            REPO_ROOT / "AGENTS.md",
+            REPO_ROOT / "CONTEXT.md",
+            core_dir / "AGENTS.md",
+            core_dir / "CONTEXT.md",
+            core_dir / "stages" / "00_bootstrap" / "CONTEXT.md",
+        ):
+            self.assertNotIn(
+                "MULTI-AGENT-PLAYBOOK.md",
+                cold_file.read_text(encoding="utf-8"),
+                f"opt-in playbook must not be referenced in cold-start file {cold_file}",
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
