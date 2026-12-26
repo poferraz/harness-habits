@@ -87,6 +87,7 @@ The agent runs `plan` first, walks you through the numbered Grill-Me defaults (p
 - [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md) — Top 3 risks, mitigations, and accepted trade-offs
 - [docs/RUNBOOK.md](docs/RUNBOOK.md) — Bootstrap, verify, rotate, and archive-first rollback
 - [docs/LESSONS.md](docs/LESSONS.md) — Blameless append-only lessons log
+- [docs/MULTI-AGENT-PLAYBOOK.md](docs/MULTI-AGENT-PLAYBOOK.md) — Opt-in L3 multi-agent review, revert-proof, and fail-closed hook playbook (`+0` default cold-start tokens)
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Local development and Conventional Commits workflow
 - [SECURITY.md](SECURITY.md) — Private vulnerability reporting
 - [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) — Community standards
