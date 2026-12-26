@@ -1775,12 +1775,14 @@ class TestBundleBVerifyChecks(unittest.TestCase):
     def test_env_example_audit_value_silence(self) -> None:
         # Passing placeholders, empty values, comments, export, quotes, and non-credential keys
         placeholder_angle = "<" + "API_KEY>"
+        placeholder_your_api = "<" + "YOUR_API_KEY>"
         green_env = "\n".join(
             [
                 "# Sample environment file",
                 "",
                 "APP_PORT=8080",
-                "API_KEY=",
+                f"API_KEY={placeholder_your_api}",
+                "BACKUP_KEY=",
                 'API_TOKEN=""',
                 "export DB_PASSWORD=''",
                 "SECRET_KEY=changeme",
@@ -1803,6 +1805,10 @@ class TestBundleBVerifyChecks(unittest.TestCase):
             write_text(target / ".env.example", green_env + "\n")
             res = self._run_isolated("verify", str(target), "--json")
             self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
+            res_strict = self._run_isolated(
+                "verify", str(target), "--strict-placeholders", "--json"
+            )
+            self.assertEqual(res_strict.returncode, 0, res_strict.stderr or res_strict.stdout)
 
         # Failing real-looking values across suffixes, export, quotes, and inline comments
         secret_val = "live_val_do_not_leak_847291"
@@ -1820,8 +1826,10 @@ class TestBundleBVerifyChecks(unittest.TestCase):
                 create_valid_icm_repo(target)
                 write_text(target / ".env.example", body)
 
-                res_json = self._run_isolated("verify", str(target), "--json")
-                res_txt = self._run_isolated("verify", str(target))
+                res_json = self._run_isolated(
+                    "verify", str(target), "--strict-placeholders", "--json"
+                )
+                res_txt = self._run_isolated("verify", str(target), "--strict-placeholders")
                 self.assertEqual(res_json.returncode, 1)
                 self.assertEqual(res_txt.returncode, 1)
 
@@ -2024,6 +2032,22 @@ class TestBundleBVerifyChecks(unittest.TestCase):
                     f"expected clean png failure for {label}, got {payload['failures']}",
                 )
 
+        # Internal non-escaping symlink assets/bad_link.png -> ../blob.bin with tEXt chunk fails
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "png-symlink-red"
+            create_valid_icm_repo(target)
+            (target / "blob.bin").write_bytes(
+                build_test_png([ihdr_chunk, (b"tEXt", b"Author\x00Bob"), idat_chunk, iend_chunk])
+            )
+            os.symlink("../blob.bin", target / "assets" / "bad_link.png")
+            res = self._run_isolated("verify", str(target), "--json")
+            self.assertEqual(res.returncode, 1)
+            payload = json.loads(res.stdout)
+            self.assertTrue(
+                any("png " in f and "assets/bad_link.png" in f for f in payload["failures"]),
+                payload["failures"],
+            )
+
     def test_strict_json_loader_in_verify_and_rollback(self) -> None:
         harness = load_harness_module()
         # Depth 32 passes, plus escaped/string brackets do not trip depth counter
@@ -2065,6 +2089,20 @@ class TestBundleBVerifyChecks(unittest.TestCase):
                     any("bad.json" in f for f in payload["failures"]),
                     f"expected bad.json failure for {label}, got {payload['failures']}",
                 )
+
+        # Internal non-escaping symlink dup_link.json -> raw.txt containing duplicate keys fails
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "json-symlink-red"
+            create_valid_icm_repo(target)
+            write_text(target / "raw.txt", '{"a": 1, "a": 2}\n')
+            os.symlink("raw.txt", target / "dup_link.json")
+            res = self._run_isolated("verify", str(target), "--json")
+            self.assertEqual(res.returncode, 1)
+            payload = json.loads(res.stdout)
+            self.assertTrue(
+                any("dup_link.json" in f for f in payload["failures"]),
+                payload["failures"],
+            )
 
         # 2. Rollback rejects every strict JSON violation in manifest.json cleanly
         for label, raw_json in bad_jsons:
@@ -2229,18 +2267,24 @@ class TestBundleBVerifyChecks(unittest.TestCase):
                     payload["failures"],
                 )
 
-        # 3. Undated pass receipt fails
-        with tempfile.TemporaryDirectory() as tmp:
-            target = Path(tmp) / "stages-undated"
-            create_valid_icm_repo(target)
-            write_text(target / "stages" / "00_bootstrap" / "check.md", "pass\n\n# Receipt without ISO date\n")
-            res = self._run_isolated("verify", str(target), "--json")
-            self.assertEqual(res.returncode, 1)
-            payload = json.loads(res.stdout)
-            self.assertTrue(
-                any("undated pass receipt" in f for f in payload["failures"]),
-                payload["failures"],
-            )
+        # 3. Undated or invalid-calendar-date pass receipt fails
+        invalid_date_receipts = [
+            ("undated", "pass\n\n# Receipt without ISO date\n"),
+            ("invalid_month_day", "pass\n\nDate: 2026-99-99\n"),
+            ("invalid_feb_30", "pass\n\nDate: 2026-02-30\n"),
+        ]
+        for label, receipt_body in invalid_date_receipts:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                target = Path(tmp) / "stages-undated"
+                create_valid_icm_repo(target)
+                write_text(target / "stages" / "00_bootstrap" / "check.md", receipt_body)
+                res = self._run_isolated("verify", str(target), "--json")
+                self.assertEqual(res.returncode, 1, f"expected fail for {label}")
+                payload = json.loads(res.stdout)
+                self.assertTrue(
+                    any("undated pass receipt" in f for f in payload["failures"]),
+                    payload["failures"],
+                )
 
 
 class TestBundleBMetaGuards(unittest.TestCase):

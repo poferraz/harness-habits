@@ -1939,7 +1939,11 @@ def _collect_hygiene_findings(
             )
         )
 
-    if strict_placeholders and not rel_posix.startswith("template/"):
+    if (
+        strict_placeholders
+        and not rel_posix.startswith("template/")
+        and posixpath.basename(rel_posix) != ".env.example"
+    ):
         match = STRICT_PLACEHOLDER_RE.search(text)
         if match:
             findings.append(
@@ -2004,6 +2008,16 @@ def _collect_hygiene_findings(
 
 def find_hygiene_issues(text: str, rel_posix: str, strict_placeholders: bool) -> list[str]:
     return [f.message for f in _collect_hygiene_findings(text, rel_posix, strict_placeholders)]
+
+
+def _has_valid_iso_date(text: str) -> bool:
+    for match in _ISO_DATE_RE.finditer(text):
+        try:
+            date.fromisoformat(match.group(0))
+            return True
+        except ValueError:
+            continue
+    return False
 
 
 def _check_icm_stage_graph(
@@ -2073,7 +2087,6 @@ def _check_icm_stage_graph(
             continue
 
         lines = chk_text.splitlines()
-        first_line = lines[0].strip() if lines else ""
         first_non_empty = next((ln.strip() for ln in lines if ln.strip()), "")
         is_pass = first_non_empty == "pass"
 
@@ -2085,11 +2098,10 @@ def _check_icm_stage_graph(
                 issues.append(
                     f"stage gate order non-monotonic: '{chk_rel}' is 'pass' after non-pass stage '{seen_non_pass_stage}'"
                 )
-            if first_line == "pass" or is_pass:
-                if not _ISO_DATE_RE.search(chk_text):
-                    issues.append(
-                        f"undated pass receipt in '{chk_rel}' (expected ISO YYYY-MM-DD date)"
-                    )
+            if not _has_valid_iso_date(chk_text):
+                issues.append(
+                    f"undated pass receipt in '{chk_rel}' (expected valid ISO YYYY-MM-DD date)"
+                )
 
     return issues
 
@@ -2247,16 +2259,13 @@ def run_verify(
                 continue
 
             suffix_low = f_path.suffix.lower()
+            resolved_f = f_path.resolve()
 
-            # Pure stdlib PNG metadata chunk check
+            # Pure stdlib PNG metadata chunk check (includes valid internal symlinks within target)
             if suffix_low == ".png":
-                if (
-                    not f_path.is_symlink()
-                    and f_path.is_file()
-                    and safe_is_within(f_path.resolve(), target_resolved)
-                ):
+                if resolved_f.is_file() and safe_is_within(resolved_f, target_resolved):
                     try:
-                        png_bytes = f_path.read_bytes()
+                        png_bytes = resolved_f.read_bytes()
                         failures.extend(check_png_chunks(png_bytes, f_rel))
                     except OSError as exc:
                         failures.append(f"cannot read PNG file '{f_rel}': {exc}")
@@ -2268,12 +2277,12 @@ def run_verify(
             if not is_hygiene_target and not is_md_target:
                 continue
 
-            if not f_path.exists() or not f_path.is_file():
+            if not resolved_f.exists() or not resolved_f.is_file() or not safe_is_within(resolved_f, target_resolved):
                 continue
 
-            if is_json_target and not f_path.is_symlink() and safe_is_within(f_path.resolve(), target_resolved):
+            if is_json_target:
                 try:
-                    if f_path.lstat().st_size > MAX_JSON_BYTES:
+                    if resolved_f.stat().st_size > MAX_JSON_BYTES:
                         failures.append(
                             f"invalid strict JSON in {f_rel}: exceeds max_bytes ({MAX_JSON_BYTES})"
                         )
@@ -2283,12 +2292,12 @@ def run_verify(
                     continue
 
             try:
-                raw_bytes = f_path.read_bytes()
+                raw_bytes = resolved_f.read_bytes()
             except OSError as exc:
                 failures.append(f"cannot read file '{f_rel}': {exc}")
                 continue
 
-            if is_json_target and not f_path.is_symlink() and safe_is_within(f_path.resolve(), target_resolved):
+            if is_json_target:
                 try:
                     strict_json_loads(raw_bytes.decode("utf-8"))
                 except (UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
