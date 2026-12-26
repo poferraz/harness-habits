@@ -846,6 +846,25 @@ class TestRepositoryReleaseReadiness(unittest.TestCase):
         lines = agents.read_text(encoding="utf-8").splitlines()
         self.assertLessEqual(len(lines), 60, f"AGENTS.md has {len(lines)} lines (> 60)")
 
+    def test_brand_svgs_well_formed_and_wrap_long_taglines(self) -> None:
+        import xml.etree.ElementTree as ET
+
+        svg_ns = {"svg": "http://www.w3.org/2000/svg"}
+        for name in ("banner-light.svg", "banner-dark.svg", "social-preview.svg"):
+            svg_path = REPO_ROOT / "assets" / name
+            self.assertTrue(svg_path.is_file(), f"missing {svg_path}")
+            root = ET.fromstring(svg_path.read_text(encoding="utf-8"))
+            self.assertTrue(root.tag.endswith("svg"), f"{name} root is not <svg>")
+            for text_el in root.findall(".//svg:text", svg_ns):
+                tspans = text_el.findall("svg:tspan", svg_ns)
+                lines = [t.text or "" for t in tspans] if tspans else [text_el.text or ""]
+                for line in lines:
+                    self.assertLessEqual(
+                        len(line.strip()),
+                        95,
+                        f"{name} line exceeds 95 chars and risks horizontal clipping: {line!r}",
+                    )
+
     def test_skill_md_retains_required_frontmatter(self) -> None:
         skill = REPO_ROOT / "SKILL.md"
         self.assertTrue(skill.is_file())

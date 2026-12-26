@@ -1,5 +1,7 @@
 # Runbook — Harness Habits
 
+Last tested: 2026-12-25
+
 Written before we need it (Habit #7): bootstrap, verify, reset/rotate, and rollback.
 
 ## 1. Bootstrap (Local Prerequisites)
@@ -26,14 +28,14 @@ wc -l AGENTS.md CONTEXT.md
 # 2. Run the unit test suite (isolated Python mode)
 python3 -I -m unittest discover -s tests -v
 
-# 3. Run the read-only ICM walk test and hygiene scan (optionally add --check-out <path>)
+# 3. Run the read-only ICM walk test and hygiene scan (optionally add --check-out, --deny-file, or --allowlist)
 python3 -I tools/harness.py verify . --strict-placeholders
 
 # 4. Preview changes against a target repo without writing (read-only Grill-Me plan + pat-down)
 python3 -I tools/harness.py plan <target>
 
-# 5. Verify repo structure, hygiene, and contrast with repo-factory's outside judge
-python3 -I <path-to-repo-factory>/_tools/verify_repo.py .
+# 5. Verify repo structure, hygiene, contrast, and live GitHub SEO with repo-factory's outside judge
+python3 -I <path-to-repo-factory>/_tools/verify_repo.py . --check-remote poferraz/harness-habits
 ```
 
 ## 3. Reset / Rotate
@@ -57,3 +59,4 @@ python3 -I <path-to-repo-factory>/_tools/verify_repo.py .
   # If post-apply edits exist, archive drifted files to _archive/pre-rollback-<ts>/ before restoring
   python3 -I tools/harness.py rollback <target> --force
   ```
+- **Irreversible limits:** File-level `_archive/` backups and `git revert` cannot undo external API calls, sent emails/webhooks, published releases/packages, rotated/revoked keys, or remote repository settings changes.
