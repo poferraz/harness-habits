@@ -23,14 +23,14 @@ Run from repository root:
 # 1. Confirm L0 routing file stays under 60 lines
 wc -l AGENTS.md CONTEXT.md
 
-# 2. Run the unit test suite
-python3 -m unittest discover -s tests -v
+# 2. Run the unit test suite (isolated Python mode)
+python3 -I -m unittest discover -s tests -v
 
 # 3. Run the read-only ICM walk test and hygiene scan (optionally add --check-out <path>)
-python3 tools/harness.py verify .
+python3 -I tools/harness.py verify . --strict-placeholders
 
-# 4. Preview changes against a target repo without writing (read-only Grill-Me plan)
-python3 tools/harness.py plan <target>
+# 4. Preview changes against a target repo without writing (read-only Grill-Me plan + pat-down)
+python3 -I tools/harness.py plan <target>
 
 # 5. Verify repo structure, hygiene, and contrast with repo-factory's outside judge
 python3 -I <path-to-repo-factory>/_tools/verify_repo.py .
@@ -45,11 +45,15 @@ python3 -I <path-to-repo-factory>/_tools/verify_repo.py .
 
 - **Uncommitted changes:** `git status` to inspect, then `git restore <file>` for files you want to discard.
 - **Committed changes:** Prefer `git revert <commit>` over force-pushing `main`.
-- **Target repos installed via `tools/harness.py apply <target>`:**
+- **Target repos installed via `python3 -I tools/harness.py apply <target> --expect-plan <digest>`:**
   ```bash
-  # Preview restoration and cleanup without touching disk
-  python3 tools/harness.py rollback <target> --dry-run
+  # Preview restoration, removals, and any post-apply DRIFT without touching disk
+  python3 -I tools/harness.py rollback <target> --dry-run
 
   # Restore backed-up originals (SHA-256 verified) and remove newly created files; keeps _archive/ intact
-  python3 tools/harness.py rollback <target>
+  # Refuses if files drifted after apply
+  python3 -I tools/harness.py rollback <target>
+
+  # If post-apply edits exist, archive drifted files to _archive/pre-rollback-<ts>/ before restoring
+  python3 -I tools/harness.py rollback <target> --force
   ```

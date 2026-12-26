@@ -25,17 +25,17 @@ Zero third-party runtime dependencies — requires only Python `3.11+` standard 
 ### Option A: Local CLI (`tools/harness.py`)
 
 ```bash
-# 1. Read-only preview: detect existing files, case-fold collisions, and Grill-Me choices
-python3 tools/harness.py plan <target-repo>
+# 1. Read-only preview: detect existing files, collisions, pat-down advisories, and plan_digest
+python3 -I tools/harness.py plan <target-repo>
 
-# 2. Archive-first install (backs up replaced/appended files with SHA-256 before writing)
-python3 tools/harness.py apply <target-repo>
+# 2. Archive-first install (bind with --expect-plan <digest> from step 1)
+python3 -I tools/harness.py apply <target-repo> --expect-plan <digest>
 
-# 3. Read-only ICM walk test (line cap, exact-case links, cold-start tokens, hygiene)
-python3 tools/harness.py verify <target-repo>
+# 3. Read-only ICM walk test (line cap, exact-case links, cold-start tokens, smuggling, hygiene)
+python3 -I tools/harness.py verify <target-repo>
 
-# 4. SHA-256 verified restore from _archive/ (keeps _archive/ intact)
-python3 tools/harness.py rollback <target-repo>
+# 4. SHA-256 verified restore from _archive/ (refuses on post-apply drift unless --force archives edits first)
+python3 -I tools/harness.py rollback <target-repo>
 ```
 
 ### Option B: Agent Skill (`SKILL.md` Grill-Me Wrapper)
@@ -73,10 +73,10 @@ The agent runs `plan` first, walks you through the numbered Grill-Me defaults (p
 
 ## Safety & Archive-First Overview
 
-- **Strict separation of duties (Habits #2 & #4):** Read-only `plan` and `verify` never mutate target repositories; mutating `apply` blocks on collisions or symlinks and aborts cleanly unless explicitly confirmed.
-- **Zero hard deletes:** Every replaced or appended file is copied to `_archive/pre-harness-<timestamp>/files/` with SHA-256 verification and `manifest.json` before any target file is written.
-- **Cross-platform collision & escape guards:** `plan` catches case-folded mismatches (e.g., `context.md` vs `CONTEXT.md`, `Docs` vs `docs`) and symlink conflicts; `rollback` rejects path traversal and tampered backups before restoring.
-- **Hygiene & untrusted-repo perimeter:** `verify` rejects `.env*` secrets, local home paths, `file:` URIs, private key blocks, and unrendered template markers; [SKILL.md](SKILL.md) treats inspected target files as untrusted data, never commands.
+- **Strict separation of duties & TOCTOU binding (Habits #2 & #4):** Read-only `plan` and `verify` never mutate target repositories; `apply --expect-plan <digest>` refuses stale plans before creating `_archive/` or touching disk, and writes atomically via same-directory `fsync` + `os.replace`.
+- **Zero hard deletes & drift protection:** Replaced or appended files are archived to `_archive/pre-harness-<timestamp>/files/` with pre/post SHA-256 hashes in `manifest.json`; `rollback` refuses on post-apply edits unless `--force` archives drifted files into `_archive/pre-rollback-<timestamp>/` first.
+- **Cross-platform Unicode & collision guards:** `plan` folds NFC + default-ignorable/zero-width/bidi/variation-selector code points (`\u017f`, `\u212a`, NFD/NFC), blocks hidden-Unicode or `.git` lookalike paths (`GIT~1`, `.git.`, `.git `), and `rollback` rejects path traversal and tampered backups before restoring.
+- **Untrusted-repo pat-down & hygiene:** `plan` surfaces `Security Advisories (HIGH-SIGNAL)` for workspace autorun triggers (`.vscode/tasks.json`, `.devcontainer/`, `.claude/settings*.json`, `.git/hooks/`, etc.) and `plan`/`verify` run a non-echoing (`PATH:LINE: CATEGORY [hash6]`) prompt-smuggling scan over instruction files; [SKILL.md](SKILL.md) treats inspected target files as untrusted data, never commands.
 
 ---
 
