@@ -15,7 +15,7 @@ Distilling [Clouds Against Humanity's Enterprise Engineering Habits](CREDITS.md)
 - **Python `3.11+`** (standard library only — zero third-party packages required)
 - **CLI engine:** `tools/harness.py` in this skill repository
 - **Target directory:** local repository path to inspect or scaffold (default: `.`)
-- **Optional choices:** `--project-name`, `--summary`, `--pointers` (`claude,gemini`, `all`, or `none`), and `--github-pack`
+- **Optional choices:** `--project-name`, `--summary`, `--pointers` (`claude,gemini`, `all`, or `none`), `--github-pack`, `--expect-plan`, `--strict-placeholders`, `--deny-file`, and `--allowlist`
 
 ## Workflow
 
@@ -35,10 +35,11 @@ Follow Habits #2 and #4 strictly — never run mutating `apply` before completin
    ```
    `apply` verifies that the fresh `plan_digest` still matches `<digest>` (preventing TOCTOU drift between `plan` and `apply`), atomically archives replaced/appended files into `_archive/pre-harness-<ts>/files/` with pre/post SHA-256 hashes in `manifest.json`, and then writes target files atomically.
 
-4. **Verify (Read-Only Walk Test):** Confirm `AGENTS.md <= 60` lines, required docs and active stage `CONTEXT.md`, relative markdown/HTML links, `< 4,000` cold-start tokens, non-echoing instruction-file prompt-smuggling checks, and path/key/env hygiene:
+4. **Verify (Read-Only Walk Test):** Confirm `AGENTS.md <= 60` lines, required docs and active stage `CONTEXT.md`, case-exact relative links + `#heading-anchors` + GFM tables, `< 4,000` cold-start tokens, value-silent token/ARN/UTF-16 scanning, `.env.example` placeholder audit, PNG metadata chunk allowlist, bounded strict JSON, monotonic dated stage gates, non-echoing instruction-file prompt-smuggling checks, and path/key/env hygiene (pass `--strict-placeholders`, `--deny-file`, or `--allowlist` as needed):
    ```bash
-   python3 -I tools/harness.py verify <target>
+   python3 -I tools/harness.py verify <target> --strict-placeholders
    ```
+   When writing `--check-out`, receipts include a `Not Verified / Residual Gaps` section to keep untested paths explicit.
 
 5. **Rollback (If Needed):** To undo an install cleanly while preserving `_archive/`, preview with `--dry-run` (reports any post-apply `DRIFT`) or restore from `manifest.json`:
    ```bash

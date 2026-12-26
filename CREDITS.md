@@ -22,7 +22,7 @@ No cloud infrastructure code (OpenTofu, Spacelift, Twingate modules) from `Cloud
 - **Repo Factory (`poferraz/repo-factory`, MIT):** 5-stage ICM pipeline conventions, `SKILL.md` flavor structure, and outside-judge verifier (`verify_repo.py`).
 - **Copier** (`copier`, MIT): Deterministic template stamping and `.copier-answers.yml` updates.
 - **Google `release-please`** (`googleapis/release-please`, Apache-2.0): Conventional Commits to SemVer tags and changelogs.
-- **OpenSSF Scorecard** (`ossf/scorecard`, Apache-2.0): Automated repository security checks with `permissions: read-all`.
+- **OpenSSF Scorecard** (`ossf/scorecard`, Apache-2.0): Automated repository security checks with `permissions: {}` and minimal job-scoped permissions.
 - **Git Your Ship Together (`ChiefGyk3D/git-your-ship-together`, Apache-2.0 with `NOTICE`):** Conceptual patterns for SHA-pinned GitHub Actions workflows, Dependabot cooldown windows, and MITRE ATLAS / redaction-first PR and issue hygiene.
 - **Git Bouncer (`ylove/git-bouncer` / `ChiefGyk3D/git-bouncer`, Apache-2.0 with `NOTICE`):** Clean-room conceptual inspiration for Unicode/default-ignorable path collision folding and untrusted-repo autorun inventory checks.
 - **Department of Internal Arguments (`ChiefGyk3D/department-of-internal-arguments`, Apache-2.0 with `NOTICE`):** Clean-room conceptual distillation of orthogonal process roles, the 3-round review cap before fresh-agent surface simplification (`34%` fix-induced late findings), and revert-proof verification discipline.
