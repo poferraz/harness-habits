@@ -5,13 +5,15 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import hashlib
 import json
 import os
 from pathlib import Path
 import posixpath
 import re
+import stat
+import struct
 import sys
 import tempfile
 from typing import Any
@@ -54,7 +56,7 @@ HYGIENE_EXTENSIONS = frozenset({
     ".cfg",
     ".ini",
 })
-HYGIENE_FILENAMES = frozenset({".cursorrules", ".gitignore"})
+HYGIENE_FILENAMES = frozenset({".cursorrules", ".gitignore", ".env.example"})
 
 # Constructed via concatenation so outside-judge hygiene scans never false-positive on this file.
 MAC_HOME_MARKER = "/" + "Users/"
@@ -63,6 +65,37 @@ FILE_URI_RE = re.compile("file:" + r"///[^\s)`\"'<>]+")
 PRIVATE_KEY_MARKER = "PRIVATE " + "KEY" + "-----"
 JINJA_TOKENS = ("{" + "{", "}" + "}", "{" + "%", "%" + "}")
 WORKFLOW_EXPR_RE = re.compile(r"\$\{" + "{" + r".*?" + "}" + r"\}", re.DOTALL)
+
+MAX_JSON_BYTES = 1_048_576
+MAX_JSON_DEPTH = 32
+_SYNTHETIC_AWS_ACCOUNTS = frozenset({"123456789012", "000000000000", "111111111111"})
+_TOKEN_HYGIENE_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("gh_token", re.compile(r"(?<![A-Za-z0-9_-])" + "gh" + r"[pousr]_[A-Za-z0-9_]{20,}")),
+    ("github_pat", re.compile(r"(?<![A-Za-z0-9_-])" + "github_" + r"pat_[A-Za-z0-9_]{20,}")),
+    ("openai_sk", re.compile(r"(?<![A-Za-z0-9_-])" + "sk" + r"-[A-Za-z0-9_-]{16,}")),
+    (
+        "aws_access_key",
+        re.compile(
+            r"(?<![A-Za-z0-9_])(?:" + "AK" + "IA|" + "AS" + r"IA)[0-9A-Z]{16}(?![0-9A-Z])"
+        ),
+    ),
+    ("gcp_api_key", re.compile(r"(?<![A-Za-z0-9_-])" + "AI" + r"za[0-9A-Za-z_-]{35}")),
+    ("slack_token", re.compile(r"(?<![A-Za-z0-9_-])" + "xox" + r"[baprs]-[0-9A-Za-z-]{10,}")),
+)
+_AWS_ARN_RE = re.compile("arn:" + "aws:" + r"[a-z0-9-]+:[a-z0-9-]*:(\d{12}):")
+_ENV_CREDENTIAL_SUFFIXES = (
+    "_KEY",
+    "_TOKEN",
+    "_SECRET",
+    "_PASSWORD",
+    "_PASS",
+    "_CREDENTIAL",
+)
+_ALLOWED_PNG_CHUNKS = frozenset(
+    {b"IHDR", b"PLTE", b"tRNS", b"IDAT", b"IEND", b"gAMA", b"cHRM", b"sRGB", b"pHYs", b"bKGD"}
+)
+_GFM_SEP_CELL_RE = re.compile(r":?-{1,}:?")
+_ISO_DATE_RE = re.compile(r"\b20\d{2}-\d{2}-\d{2}\b")
 
 PLACEHOLDER_PROJECT_NAME = "<" + "PROJECT_NAME>"
 PLACEHOLDER_SUMMARY = "<" + "PROJECT_ONE_LINE_SUMMARY>"
@@ -1239,8 +1272,55 @@ def exact_case_check(
     return True, curr, None
 
 
-def strip_markdown_code(text: str) -> str:
-    """Strip fenced code blocks (``` / ~~~) and inline backtick spans line by line."""
+def _mask_inline_code_line(line: str, mask: str) -> str:
+    """Replace CommonMark inline backtick spans with `mask` in strict O(N) time."""
+    if "`" not in line:
+        return line
+    runs: list[tuple[int, int, int]] = []
+    n = len(line)
+    i = 0
+    while i < n:
+        if line[i] == "`":
+            j = i + 1
+            while j < n and line[j] == "`":
+                j += 1
+            runs.append((i, j, j - i))
+            i = j
+        else:
+            i += 1
+    if len(runs) < 2:
+        return line
+
+    by_len: dict[int, list[int]] = {}
+    for idx, (_, _, rlen) in enumerate(runs):
+        by_len.setdefault(rlen, []).append(idx)
+    ptrs: dict[int, int] = {rlen: 0 for rlen in by_len}
+
+    out: list[str] = []
+    cursor = 0
+    idx = 0
+    while idx < len(runs):
+        start, _, rlen = runs[idx]
+        positions = by_len[rlen]
+        p = ptrs[rlen]
+        while p < len(positions) and positions[p] <= idx:
+            p += 1
+        ptrs[rlen] = p
+        if p < len(positions):
+            partner_idx = positions[p]
+            ptrs[rlen] = p + 1
+            out.append(line[cursor:start])
+            out.append(mask)
+            cursor = runs[partner_idx][1]
+            idx = partner_idx + 1
+        else:
+            idx += 1
+    out.append(line[cursor:])
+    return "".join(out)
+
+
+def strip_markdown_code(text: str, *, inline_mask: str = "") -> str:
+    """Strip fenced code blocks (``` / ~~~) and mask inline backtick spans line by line."""
     out_lines: list[str] = []
     fence_char: str | None = None
     fence_len = 0
@@ -1254,9 +1334,7 @@ def strip_markdown_code(text: str) -> str:
                 fence_len = len(m.group(1))
                 out_lines.append("")
                 continue
-            # Strip inline code spans on non-fenced lines
-            cleaned = re.sub(r"(`+)([^`]|(?!(?<!`)\1(?!`)))*?\1", "", line)
-            out_lines.append(cleaned)
+            out_lines.append(_mask_inline_code_line(line, inline_mask))
         else:
             close_pattern = "^" + re.escape(fence_char) + "{" + str(fence_len) + r",}\s*$"
             m = re.match(close_pattern, stripped)
@@ -1268,8 +1346,9 @@ def strip_markdown_code(text: str) -> str:
     return "\n".join(out_lines)
 
 
-def extract_markdown_hrefs(cleaned_text: str) -> list[str]:
+def _extract_markdown_links_with_empty(cleaned_text: str) -> tuple[list[str], list[int]]:
     hrefs: list[str] = []
+    empty_lines: list[int] = []
     pos = 0
     length = len(cleaned_text)
 
@@ -1278,7 +1357,6 @@ def extract_markdown_hrefs(cleaned_text: str) -> list[str]:
         if not m:
             break
         idx = m.end()
-        # Scan until matching ')' supporting balanced parentheses and <...>
         depth = 1
         in_angle = False
         chars: list[str] = []
@@ -1304,8 +1382,11 @@ def extract_markdown_hrefs(cleaned_text: str) -> list[str]:
             idx += 1
 
         pos = idx + 1
+        if depth != 0:
+            continue
         raw_inner = "".join(chars).strip()
         if not raw_inner:
+            empty_lines.append(cleaned_text[: m.start()].count("\n") + 1)
             continue
 
         if raw_inner.startswith("<"):
@@ -1323,8 +1404,226 @@ def extract_markdown_hrefs(cleaned_text: str) -> list[str]:
 
         if href:
             hrefs.append(href)
+        else:
+            empty_lines.append(cleaned_text[: m.start()].count("\n") + 1)
 
+    return hrefs, empty_lines
+
+
+def extract_markdown_hrefs(cleaned_text: str) -> list[str]:
+    hrefs, _ = _extract_markdown_links_with_empty(cleaned_text)
     return hrefs
+
+
+def github_heading_slug(raw_heading: str) -> str:
+    """Compute GitHub GFM heading anchor slug."""
+    text = re.sub(r"\s+#+\s*$", "", raw_heading.strip())
+    text = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", text)
+    text = text.replace("`", "").lower()
+    chars: list[str] = []
+    for ch in text:
+        if ch == " ":
+            chars.append("-")
+        elif ch in ("-", "_") or ch.isalnum():
+            chars.append(ch)
+    return "".join(chars)
+
+
+def extract_markdown_heading_slugs(text: str) -> set[str]:
+    """Extract GFM heading slugs outside code fences, applying -1/-2 duplicate suffixes."""
+    slugs: set[str] = set()
+    counts: dict[str, int] = {}
+    fence_char: str | None = None
+    fence_len = 0
+
+    for line in text.splitlines():
+        stripped = line.lstrip()
+        if fence_char is None:
+            m_fence = re.match(r"^(`{3,}|~{3,})", stripped)
+            if m_fence:
+                fence_char = m_fence.group(1)[0]
+                fence_len = len(m_fence.group(1))
+                continue
+            m_hdr = re.match(r"^\s{0,3}#{1,6}\s+(.+?)\s*$", line)
+            if m_hdr:
+                base = github_heading_slug(m_hdr.group(1))
+                if not base:
+                    continue
+                if base not in counts:
+                    counts[base] = 0
+                    slug = base
+                else:
+                    counts[base] += 1
+                    slug = f"{base}-{counts[base]}"
+                while slug in slugs:
+                    counts[base] += 1
+                    slug = f"{base}-{counts[base]}"
+                slugs.add(slug)
+        else:
+            close_pat = "^" + re.escape(fence_char) + "{" + str(fence_len) + r",}\s*$"
+            if re.match(close_pat, stripped):
+                fence_char = None
+                fence_len = 0
+    return slugs
+
+
+def _split_gfm_table_row(masked_line: str) -> list[str]:
+    s = masked_line.strip()
+    cells: list[str] = []
+    buf: list[str] = []
+    i = 0
+    n = len(s)
+    ended_with_pipe = False
+    while i < n:
+        if s[i] == "\\" and i + 1 < n and s[i + 1] in ("|", "\\"):
+            buf.append(s[i + 1])
+            i += 2
+            ended_with_pipe = False
+        elif s[i] == "|":
+            cells.append("".join(buf))
+            buf = []
+            i += 1
+            ended_with_pipe = True
+        else:
+            buf.append(s[i])
+            i += 1
+            ended_with_pipe = False
+    cells.append("".join(buf))
+    if s.startswith("|") and cells:
+        cells = cells[1:]
+    if ended_with_pipe and cells:
+        cells = cells[:-1]
+    return [c.strip() for c in cells]
+
+
+def _is_gfm_separator_row(masked_line: str) -> tuple[bool, int]:
+    if "|" not in masked_line or "-" not in masked_line:
+        return False, 0
+    cells = _split_gfm_table_row(masked_line)
+    if not cells:
+        return False, 0
+    if all(_GFM_SEP_CELL_RE.fullmatch(c) for c in cells):
+        return True, len(cells)
+    return False, 0
+
+
+def check_gfm_tables(text: str, rel_posix: str) -> list[str]:
+    """Verify GFM table header, separator, and data row column counts match outside fences."""
+    issues: list[str] = []
+    masked_lines = strip_markdown_code(text, inline_mask="code").splitlines()
+    total = len(masked_lines)
+    i = 0
+    while i < total:
+        if (
+            i + 1 < total
+            and "|" in masked_lines[i]
+            and not masked_lines[i].lstrip().startswith("#")
+        ):
+            is_sep, sep_cols = _is_gfm_separator_row(masked_lines[i + 1])
+            if is_sep:
+                header_cols = len(_split_gfm_table_row(masked_lines[i]))
+                if header_cols != sep_cols:
+                    issues.append(
+                        f"markdown table column mismatch in {rel_posix}:{i + 2} "
+                        f"(header {header_cols}, separator {sep_cols})"
+                    )
+                j = i + 2
+                while j < total:
+                    row = masked_lines[j]
+                    s = row.strip()
+                    if not s or "|" not in row or s.startswith(("#", ">")):
+                        break
+                    row_cols = len(_split_gfm_table_row(row))
+                    if row_cols != header_cols:
+                        issues.append(
+                            f"markdown table column mismatch in {rel_posix}:{j + 1} "
+                            f"(expected {header_cols}, got {row_cols})"
+                        )
+                    j += 1
+                i = j
+                continue
+        i += 1
+    return issues
+
+
+def strict_json_loads(
+    raw_text: str, *, max_bytes: int = MAX_JSON_BYTES, max_depth: int = MAX_JSON_DEPTH
+) -> Any:
+    """Bounded, non-recursive strict JSON parser rejecting duplicate keys and NaN/Infinity."""
+    if not isinstance(raw_text, str):
+        raise ValueError("JSON input must be a string")
+    if len(raw_text.encode("utf-8")) > max_bytes:
+        raise ValueError(f"JSON payload exceeds max_bytes ({max_bytes})")
+
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw_text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting depth exceeds max_depth ({max_depth})")
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+
+    def _reject_dup_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj: dict[str, Any] = {}
+        for key, val in pairs:
+            if key in obj:
+                raise ValueError(f"duplicate JSON object key: {key!r}")
+            obj[key] = val
+        return obj
+
+    def _reject_constant(token: str) -> Any:
+        raise ValueError(f"non-standard JSON constant rejected: {token!r}")
+
+    return json.loads(
+        raw_text,
+        object_pairs_hook=_reject_dup_keys,
+        parse_constant=_reject_constant,
+    )
+
+
+def check_png_chunks(data: bytes, rel_posix: str) -> list[str]:
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return [f"png invalid signature in {rel_posix}"]
+    pos = 8
+    total = len(data)
+    chunks: list[bytes] = []
+    disallowed: list[str] = []
+    while pos < total:
+        if pos + 12 > total:
+            return [f"png truncated chunk header in {rel_posix}"]
+        length, ctype = struct.unpack(">I4s", data[pos : pos + 8])
+        if pos + 12 + length > total:
+            return [f"png truncated chunk payload in {rel_posix}"]
+        if (ctype == b"IHDR" and length != 13) or (ctype == b"IEND" and length != 0):
+            return [f"png invalid {ctype.decode('latin-1')} chunk length in {rel_posix}"]
+        chunks.append(ctype)
+        if ctype not in _ALLOWED_PNG_CHUNKS:
+            disallowed.append(ctype.decode("latin-1", errors="replace"))
+        pos += 12 + length
+        if ctype == b"IEND":
+            if pos != total:
+                return [f"png trailing bytes after IEND in {rel_posix}"]
+            break
+    if not chunks or chunks[0] != b"IHDR" or chunks[-1] != b"IEND":
+        return [f"png invalid chunk order (IHDR first, IEND last) in {rel_posix}"]
+    if disallowed:
+        joined = ", ".join(dict.fromkeys(disallowed))
+        return [f"png disallowed metadata chunk(s) [{joined}] in {rel_posix}"]
+    return []
 
 
 def extract_html_asset_refs(cleaned_text: str) -> list[str]:
@@ -1394,49 +1693,428 @@ def select_active_stage(
         )
         if not ok_chk or chk_path is None:
             return name, ctx_path, None
-        first_line = (
-            chk_path.read_text(encoding="utf-8", errors="replace").splitlines()[:1] or [""]
-        )[0].strip()
-        if first_line != "pass":
+        chk_text = decode_untrusted_text(chk_path.read_bytes())
+        first_non_empty = next(
+            (ln.strip() for ln in chk_text.splitlines() if ln.strip()), ""
+        )
+        if first_non_empty != "pass":
             return name, ctx_path, None
 
     last_name, last_ctx = valid_stages[-1]
     return last_name, last_ctx, None
 
 
-def find_hygiene_issues(text: str, rel_posix: str, strict_placeholders: bool) -> list[str]:
-    issues: list[str] = []
+@dataclass(frozen=True)
+class HygieneFinding:
+    rel_posix: str
+    rule_id: str
+    rule_tags: tuple[str, ...]
+    message: str
+
+
+def _unquote_env_value(raw_val: str) -> str:
+    val = raw_val.strip()
+    if not val:
+        return ""
+    if val.startswith('"'):
+        i = 1
+        while i < len(val):
+            if val[i] == "\\" and i + 1 < len(val):
+                i += 2
+                continue
+            if val[i] == '"':
+                return val[1:i].strip()
+            i += 1
+        return val[1:].strip()
+    if val.startswith("'"):
+        end_q = val.find("'", 1)
+        if end_q != -1:
+            return val[1:end_q].strip()
+        return val[1:].strip()
+    hash_idx = val.find("#")
+    if hash_idx != -1:
+        val = val[:hash_idx]
+    return val.strip()
+
+
+def _is_synthetic_env_placeholder(val: str) -> bool:
+    if not val:
+        return True
+    if val.startswith("<") and val.endswith(">") and len(val) >= 3:
+        return True
+    low = val.lower()
+    if low in {"changeme", "replace_me"}:
+        return True
+    return low.startswith(("your_", "example", "dummy", "test", "xxx", "todo"))
+
+
+def _audit_env_example_findings(text: str, rel_posix: str) -> list[HygieneFinding]:
+    findings: list[HygieneFinding] = []
+    for line_no, raw_line in enumerate(text.splitlines(), start=1):
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith(("export ", "export\t")):
+            stripped = stripped[6:].lstrip()
+        if "=" not in stripped:
+            continue
+        key_raw, val_raw = stripped.split("=", 1)
+        key = key_raw.strip()
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+            continue
+        if not key.upper().endswith(_ENV_CREDENTIAL_SUFFIXES):
+            continue
+        val = _unquote_env_value(val_raw)
+        if not _is_synthetic_env_placeholder(val):
+            findings.append(
+                HygieneFinding(
+                    rel_posix=rel_posix,
+                    rule_id=f"env_example:{key}",
+                    rule_tags=(
+                        f"env_example:{key}",
+                        f".env.example non-placeholder {key}",
+                        "env_example",
+                        "hygiene",
+                    ),
+                    message=f"hygiene (.env.example non-placeholder {key}) in {rel_posix}:{line_no}",
+                )
+            )
+    return findings
+
+
+def _load_deny_file(deny_file: Path) -> tuple[list[tuple[int, str]], str | None]:
+    if deny_file.is_symlink() or not deny_file.exists() or not deny_file.is_file():
+        return [], f"invalid --deny-file '{deny_file}': must exist and be a regular non-symlink file"
+    try:
+        st = deny_file.lstat()
+    except OSError as exc:
+        return [], f"cannot stat --deny-file '{deny_file}': {exc}"
+    if os.name == "posix" and (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+        return [], (
+            f"insecure --deny-file permissions on '{deny_file}': "
+            "group/world permissions must be 0 (expected 0600 or 0400)"
+        )
+    if st.st_size > MAX_PATDOWN_BYTES:
+        return [], f"--deny-file '{deny_file}' exceeds max size ({MAX_PATDOWN_BYTES} bytes)"
+    try:
+        text = decode_untrusted_text(deny_file.read_bytes())
+    except OSError as exc:
+        return [], f"cannot read --deny-file '{deny_file}': {exc}"
+
+    terms: list[tuple[int, str]] = []
+    idx = 0
+    for raw_line in text.splitlines():
+        term = raw_line.rstrip("\r\n")
+        if not term.strip() or term.lstrip().startswith("#"):
+            continue
+        idx += 1
+        terms.append((idx, term))
+    return terms, None
+
+
+def _load_allowlist(allowlist_file: Path) -> tuple[list[tuple[str, str]], list[str]]:
+    if allowlist_file.is_symlink() or not allowlist_file.exists() or not allowlist_file.is_file():
+        return [], [
+            f"invalid --allowlist '{allowlist_file}': must exist and be a regular non-symlink file"
+        ]
+    try:
+        st = allowlist_file.lstat()
+    except OSError as exc:
+        return [], [f"cannot stat --allowlist '{allowlist_file}': {exc}"]
+    if st.st_size > MAX_JSON_BYTES:
+        return [], [f"invalid --allowlist '{allowlist_file}': exceeds max_bytes ({MAX_JSON_BYTES})"]
+    try:
+        raw_text = allowlist_file.read_bytes().decode("utf-8")
+        parsed = strict_json_loads(raw_text)
+    except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
+        return [], [f"malformed --allowlist '{allowlist_file}': {exc}"]
+
+    if not isinstance(parsed, list):
+        return [], [f"malformed --allowlist '{allowlist_file}': top-level JSON must be a list"]
+
+    today_utc = datetime.now(timezone.utc).date()
+    entries: list[tuple[str, str]] = []
+    errors: list[str] = []
+    allowed_keys = {"path", "rule", "reason", "expires"}
+
+    for idx, item in enumerate(parsed, start=1):
+        if not isinstance(item, dict):
+            errors.append(f"malformed --allowlist entry #{idx}: expected JSON object")
+            continue
+        extra_keys = set(item.keys()) - allowed_keys
+        if extra_keys:
+            errors.append(
+                f"malformed --allowlist entry #{idx}: unexpected field(s) {sorted(extra_keys)}"
+            )
+            continue
+        path_val = item.get("path")
+        rule_val = item.get("rule")
+        reason_val = item.get("reason")
+        if not isinstance(path_val, str) or not path_val.strip():
+            errors.append(f"malformed --allowlist entry #{idx}: missing non-empty 'path'")
+            continue
+        if not isinstance(rule_val, str) or not rule_val.strip():
+            errors.append(f"malformed --allowlist entry #{idx}: missing non-empty 'rule'")
+            continue
+        if not isinstance(reason_val, str) or not reason_val.strip():
+            errors.append(f"malformed --allowlist entry #{idx}: missing non-empty 'reason'")
+            continue
+        if "expires" in item and item["expires"] is not None:
+            exp_val = item["expires"]
+            if not isinstance(exp_val, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", exp_val):
+                errors.append(
+                    f"malformed --allowlist entry #{idx}: invalid 'expires' date (expected YYYY-MM-DD)"
+                )
+                continue
+            try:
+                exp_date = date.fromisoformat(exp_val)
+            except ValueError:
+                errors.append(f"malformed --allowlist entry #{idx}: invalid calendar date '{exp_val}'")
+                continue
+            if exp_date < today_utc:
+                errors.append(
+                    f"expired --allowlist entry #{idx} for '{path_val.strip()}': {exp_val} < {today_utc.isoformat()}"
+                )
+                continue
+        entries.append((path_val.strip(), rule_val.strip()))
+
+    return entries, errors
+
+
+def _collect_hygiene_findings(
+    text: str,
+    rel_posix: str,
+    strict_placeholders: bool,
+    *,
+    deny_terms: list[tuple[int, str]] | None = None,
+) -> list[HygieneFinding]:
+    findings: list[HygieneFinding] = []
     if MAC_HOME_MARKER in text:
-        issues.append(f"hygiene (local macOS path) in {rel_posix}")
+        findings.append(
+            HygieneFinding(
+                rel_posix=rel_posix,
+                rule_id="local_macos_path",
+                rule_tags=("local_macos_path", "local macOS path", "hygiene"),
+                message=f"hygiene (local macOS path) in {rel_posix}",
+            )
+        )
     if LINUX_HOME_RE.search(text):
-        issues.append(f"hygiene (local Linux path) in {rel_posix}")
+        findings.append(
+            HygieneFinding(
+                rel_posix=rel_posix,
+                rule_id="local_linux_path",
+                rule_tags=("local_linux_path", "local Linux path", "hygiene"),
+                message=f"hygiene (local Linux path) in {rel_posix}",
+            )
+        )
     if FILE_URI_RE.search(text):
-        issues.append(f"hygiene (local file URI) in {rel_posix}")
+        findings.append(
+            HygieneFinding(
+                rel_posix=rel_posix,
+                rule_id="local_file_uri",
+                rule_tags=("local_file_uri", "local file URI", "hygiene"),
+                message=f"hygiene (local file URI) in {rel_posix}",
+            )
+        )
     if PRIVATE_KEY_MARKER in text:
-        issues.append(f"hygiene (private key block) in {rel_posix}")
+        findings.append(
+            HygieneFinding(
+                rel_posix=rel_posix,
+                rule_id="private_key",
+                rule_tags=("private_key", "private key block", "hygiene"),
+                message=f"hygiene (private key block) in {rel_posix}",
+            )
+        )
 
     jinja_text = (
         WORKFLOW_EXPR_RE.sub("", text) if rel_posix.startswith(".github/workflows/") else text
     )
     if any(tok in jinja_text for tok in JINJA_TOKENS):
-        issues.append(f"hygiene (unrendered Jinja syntax) in {rel_posix}")
+        findings.append(
+            HygieneFinding(
+                rel_posix=rel_posix,
+                rule_id="jinja_syntax",
+                rule_tags=("jinja_syntax", "unrendered Jinja syntax", "hygiene"),
+                message=f"hygiene (unrendered Jinja syntax) in {rel_posix}",
+            )
+        )
 
-    if strict_placeholders and not rel_posix.startswith("template/"):
+    if (
+        strict_placeholders
+        and not rel_posix.startswith("template/")
+        and posixpath.basename(rel_posix) != ".env.example"
+    ):
         match = STRICT_PLACEHOLDER_RE.search(text)
         if match:
-            issues.append(
-                f"unrendered placeholder '<{match.group(1)}>' in {rel_posix}"
+            findings.append(
+                HygieneFinding(
+                    rel_posix=rel_posix,
+                    rule_id="strict_placeholder",
+                    rule_tags=("strict_placeholder", "unrendered placeholder", "hygiene"),
+                    message=f"unrendered placeholder '<{match.group(1)}>' in {rel_posix}",
+                )
             )
+
+    lines = text.splitlines()
+    for line_no, line in enumerate(lines, start=1):
+        for rule_id, pat in _TOKEN_HYGIENE_RULES:
+            if pat.search(line):
+                findings.append(
+                    HygieneFinding(
+                        rel_posix=rel_posix,
+                        rule_id=rule_id,
+                        rule_tags=(rule_id, f"token pattern {rule_id}", "token_pattern", "hygiene"),
+                        message=f"hygiene (token pattern {rule_id}) in {rel_posix}:{line_no}",
+                    )
+                )
+        for arn_match in _AWS_ARN_RE.finditer(line):
+            if arn_match.group(1) not in _SYNTHETIC_AWS_ACCOUNTS:
+                findings.append(
+                    HygieneFinding(
+                        rel_posix=rel_posix,
+                        rule_id="aws_account_arn",
+                        rule_tags=(
+                            "aws_account_arn",
+                            "token pattern aws_account_arn",
+                            "token_pattern",
+                            "hygiene",
+                        ),
+                        message=f"hygiene (token pattern aws_account_arn) in {rel_posix}:{line_no}",
+                    )
+                )
+                break
+        if deny_terms:
+            for idx, term in deny_terms:
+                if term in line:
+                    findings.append(
+                        HygieneFinding(
+                            rel_posix=rel_posix,
+                            rule_id=f"deny_file:{idx}",
+                            rule_tags=(
+                                f"deny_file:{idx}",
+                                f"deny-file rule #{idx}",
+                                "deny_file",
+                                "hygiene",
+                            ),
+                            message=f"hygiene (deny-file rule #{idx}) in {rel_posix}:{line_no}",
+                        )
+                    )
+
+    if posixpath.basename(rel_posix) == ".env.example":
+        findings.extend(_audit_env_example_findings(text, rel_posix))
+
+    return findings
+
+
+def find_hygiene_issues(text: str, rel_posix: str, strict_placeholders: bool) -> list[str]:
+    return [f.message for f in _collect_hygiene_findings(text, rel_posix, strict_placeholders)]
+
+
+def _has_valid_iso_date(text: str) -> bool:
+    for match in _ISO_DATE_RE.finditer(text):
+        try:
+            date.fromisoformat(match.group(0))
+            return True
+        except ValueError:
+            continue
+    return False
+
+
+def _check_icm_stage_graph(
+    target_resolved: Path, context_text: str | None
+) -> list[str]:
+    issues: list[str] = []
+    ok_dir, stages_dir, _ = exact_case_check(target_resolved, "stages", expect_kind="dir")
+    if not ok_dir or stages_dir is None:
+        return issues
+
+    try:
+        stage_names = sorted(
+            name
+            for name in os.listdir(stages_dir)
+            if name not in SKIP_DIRS and (stages_dir / name).is_dir()
+        )
+    except OSError:
+        return issues
+
+    stage_contexts: list[str] = []
+    for name in stage_names:
+        ctx_rel = f"stages/{name}/CONTEXT.md"
+        ok_ctx, _, _ = exact_case_check(target_resolved, ctx_rel, expect_kind="file")
+        if ok_ctx:
+            stage_contexts.append(name)
+
+    if context_text is not None:
+        context_refs: set[str] = set()
+        for href in extract_markdown_hrefs(strip_markdown_code(context_text)):
+            low_href = href.lower()
+            if (
+                low_href.startswith(
+                    ("http://", "https://", "mailto:", "tel:", "data:", "javascript:")
+                )
+                or href.startswith("#")
+            ):
+                continue
+            stripped = unquote(href.split("#", 1)[0].split("?", 1)[0]).strip()
+            if stripped and not stripped.startswith("/") and "\\" not in stripped:
+                context_refs.add(posixpath.normpath(stripped))
+        for name in stage_contexts:
+            expected_rel = f"stages/{name}/CONTEXT.md"
+            if expected_rel not in context_refs:
+                issues.append(
+                    f"orphan stage not referenced in CONTEXT.md: '{expected_rel}'"
+                )
+
+    seen_non_pass_stage: str | None = None
+    for name in stage_contexts:
+        chk_rel = f"stages/{name}/check.md"
+        ok_chk, chk_path, err_chk = exact_case_check(
+            target_resolved, chk_rel, expect_kind="file"
+        )
+        if not ok_chk or chk_path is None:
+            if err_chk and ("case" in err_chk or "symlink" in err_chk):
+                issues.append(f"stage receipt check failed: {err_chk}")
+            if seen_non_pass_stage is None:
+                seen_non_pass_stage = name
+            continue
+
+        try:
+            chk_text = decode_untrusted_text(chk_path.read_bytes())
+        except OSError as exc:
+            issues.append(f"cannot read stage receipt '{chk_rel}': {exc}")
+            if seen_non_pass_stage is None:
+                seen_non_pass_stage = name
+            continue
+
+        lines = chk_text.splitlines()
+        first_non_empty = next((ln.strip() for ln in lines if ln.strip()), "")
+        is_pass = first_non_empty == "pass"
+
+        if not is_pass:
+            if seen_non_pass_stage is None:
+                seen_non_pass_stage = name
+        else:
+            if seen_non_pass_stage is not None:
+                issues.append(
+                    f"stage gate order non-monotonic: '{chk_rel}' is 'pass' after non-pass stage '{seen_non_pass_stage}'"
+                )
+            if not _has_valid_iso_date(chk_text):
+                issues.append(
+                    f"undated pass receipt in '{chk_rel}' (expected valid ISO YYYY-MM-DD date)"
+                )
 
     return issues
 
 
 def run_verify(
     target: Path,
-    max_agents_lines: int,
-    max_tokens: int,
-    stage: str | None,
-    strict_placeholders: bool,
+    max_agents_lines: int = 60,
+    max_tokens: int = 4000,
+    stage: str | None = None,
+    strict_placeholders: bool = False,
+    *,
+    deny_file: Path | None = None,
+    allowlist: Path | None = None,
 ) -> dict[str, Any]:
     failures: list[str] = []
     notes: list[str] = []
@@ -1458,6 +2136,23 @@ def run_verify(
             "failures": [msg],
         }
 
+    deny_terms: list[tuple[int, str]] = []
+    if deny_file is not None:
+        deny_terms, deny_err = _load_deny_file(deny_file)
+        if deny_err:
+            failures.append(deny_err)
+
+    allowlist_entries: list[tuple[str, str]] = []
+    if allowlist is not None:
+        allowlist_entries, allowlist_errs = _load_allowlist(allowlist)
+        failures.extend(allowlist_errs)
+
+    def _is_allowlisted(finding: HygieneFinding) -> bool:
+        for al_path, al_rule in allowlist_entries:
+            if al_path == finding.rel_posix and al_rule in finding.rule_tags:
+                return True
+        return False
+
     target_resolved = target.resolve()
 
     # 1. L0 AGENTS.md (case-exact + line cap)
@@ -1469,7 +2164,7 @@ def run_verify(
     if not ok_agents or agents_path is None:
         failures.append(f"L0 AGENTS.md check failed: {err_agents}")
     else:
-        agents_text = agents_path.read_text(encoding="utf-8", errors="replace")
+        agents_text = decode_untrusted_text(agents_path.read_bytes())
         agents_lines = len(agents_text.splitlines())
         notes.append(f"AGENTS.md lines={agents_lines} (limit <= {max_agents_lines})")
         if agents_lines > max_agents_lines:
@@ -1486,15 +2181,18 @@ def run_verify(
         if not ok_doc or doc_path is None:
             failures.append(f"required doc missing/invalid: {err_doc}")
         elif rel_doc == "CONTEXT.md":
-            docs_texts[rel_doc] = doc_path.read_text(encoding="utf-8", errors="replace")
+            docs_texts[rel_doc] = decode_untrusted_text(doc_path.read_bytes())
 
     active_stage, active_l2_path, err_stage = select_active_stage(target_resolved, stage)
     l2_text = ""
     if err_stage or active_l2_path is None:
         failures.append(f"active L2 stage check failed: {err_stage}")
     else:
-        l2_text = active_l2_path.read_text(encoding="utf-8", errors="replace")
+        l2_text = decode_untrusted_text(active_l2_path.read_bytes())
         notes.append(f"active_stage={active_stage}")
+
+    # 2b. ICM stage graph bijection, monotonicity, & dated pass receipts
+    failures.extend(_check_icm_stage_graph(target_resolved, docs_texts.get("CONTEXT.md")))
 
     # 3. Cold-start token estimate (L0 + L1 + active L2 < max_tokens)
     cold_start_chars: int | None = None
@@ -1512,9 +2210,21 @@ def run_verify(
     else:
         failures.append("cannot compute cold-start token estimate without L0, L1, and active L2")
 
-    # 4 & 5. Walk tree once for relative link checks + hygiene scan
+    # 4 & 5. Walk tree once for relative link checks, PNG metadata, strict JSON, & hygiene scan
     links_checked = 0
     hygiene_scanned = 0
+    heading_slugs_cache: dict[Path, set[str]] = {}
+
+    def _get_heading_slugs(md_path: Path, preloaded_text: str | None = None) -> set[str]:
+        key = md_path.resolve()
+        if key not in heading_slugs_cache:
+            content = (
+                preloaded_text
+                if preloaded_text is not None
+                else decode_untrusted_text(md_path.read_bytes())
+            )
+            heading_slugs_cache[key] = extract_markdown_heading_slugs(content)
+        return heading_slugs_cache[key]
 
     for dirpath, dirnames, filenames in os.walk(target_resolved, topdown=True, followlinks=False):
         rel_dir = Path(dirpath).relative_to(target_resolved)
@@ -1548,40 +2258,89 @@ def run_verify(
                 failures.append(f"hygiene (forbidden env file) in {f_rel}")
                 continue
 
-            is_hygiene_target = (
-                f_path.suffix.lower() in HYGIENE_EXTENSIONS or fname in HYGIENE_FILENAMES
-            )
-            if not is_hygiene_target and f_path.suffix.lower() != ".md":
+            suffix_low = f_path.suffix.lower()
+            resolved_f = f_path.resolve()
+
+            # Pure stdlib PNG metadata chunk check (includes valid internal symlinks within target)
+            if suffix_low == ".png":
+                if resolved_f.is_file() and safe_is_within(resolved_f, target_resolved):
+                    try:
+                        png_bytes = resolved_f.read_bytes()
+                        failures.extend(check_png_chunks(png_bytes, f_rel))
+                    except OSError as exc:
+                        failures.append(f"cannot read PNG file '{f_rel}': {exc}")
                 continue
 
-            if not f_path.exists() or not f_path.is_file():
+            is_hygiene_target = suffix_low in HYGIENE_EXTENSIONS or fname in HYGIENE_FILENAMES
+            is_json_target = suffix_low == ".json"
+            is_md_target = suffix_low == ".md"
+            if not is_hygiene_target and not is_md_target:
                 continue
+
+            if not resolved_f.exists() or not resolved_f.is_file() or not safe_is_within(resolved_f, target_resolved):
+                continue
+
+            if is_json_target:
+                try:
+                    if resolved_f.stat().st_size > MAX_JSON_BYTES:
+                        failures.append(
+                            f"invalid strict JSON in {f_rel}: exceeds max_bytes ({MAX_JSON_BYTES})"
+                        )
+                        continue
+                except OSError as exc:
+                    failures.append(f"cannot stat JSON file '{f_rel}': {exc}")
+                    continue
 
             try:
-                text = f_path.read_text(encoding="utf-8", errors="replace")
+                raw_bytes = resolved_f.read_bytes()
             except OSError as exc:
                 failures.append(f"cannot read file '{f_rel}': {exc}")
                 continue
 
+            if is_json_target:
+                try:
+                    strict_json_loads(raw_bytes.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
+                    failures.append(f"invalid strict JSON in {f_rel}: {exc}")
+
+            text = decode_untrusted_text(raw_bytes)
+
             if is_hygiene_target:
                 hygiene_scanned += 1
-                failures.extend(find_hygiene_issues(text, f_rel, strict_placeholders))
+                for finding in _collect_hygiene_findings(
+                    text, f_rel, strict_placeholders, deny_terms=deny_terms
+                ):
+                    if not _is_allowlisted(finding):
+                        failures.append(finding.message)
 
-            if f_path.suffix.lower() == ".md":
+            if is_md_target:
                 cleaned = strip_markdown_code(text)
-                md_refs = [(href, "any") for href in extract_markdown_hrefs(cleaned)]
-                html_refs = [(href, "file") for href in extract_html_asset_refs(cleaned)]
+                md_hrefs, empty_lines = _extract_markdown_links_with_empty(cleaned)
+                for empty_line in empty_lines:
+                    failures.append(f"broken/empty link in {f_rel}:{empty_line}")
+
+                failures.extend(check_gfm_tables(text, f_rel))
+                current_slugs = _get_heading_slugs(f_path, preloaded_text=text)
+
+                md_refs = [(href, "any", True) for href in md_hrefs]
+                html_refs = [(href, "file", False) for href in extract_html_asset_refs(cleaned)]
                 base_rel_dir = rel_dir.as_posix() if rel_dir != Path(".") else ""
 
-                for raw_ref, expect_kind in md_refs + html_refs:
+                for raw_ref, expect_kind, is_md_link in md_refs + html_refs:
                     low_ref = raw_ref.lower()
-                    if (
-                        not raw_ref
-                        or raw_ref.startswith("#")
-                        or low_ref.startswith(
-                            ("http://", "https://", "mailto:", "tel:", "data:", "javascript:")
-                        )
+                    if not raw_ref or low_ref.startswith(
+                        ("http://", "https://", "mailto:", "tel:", "data:", "javascript:")
                     ):
+                        continue
+
+                    if raw_ref.startswith("#"):
+                        if is_md_link:
+                            links_checked += 1
+                            frag = unquote(raw_ref[1:]).strip()
+                            if not frag or frag not in current_slugs:
+                                failures.append(
+                                    f"broken anchor in {f_rel}: '{raw_ref}' (heading '#{frag}' not found)"
+                                )
                         continue
 
                     stripped_ref = raw_ref.split("#", 1)[0].split("?", 1)[0]
@@ -1604,13 +2363,33 @@ def run_verify(
                         )
                         continue
 
-                    ok_link, _, err_link = exact_case_check(
+                    ok_link, resolved_link, err_link = exact_case_check(
                         target_resolved, norm_rel, expect_kind=expect_kind
                     )
-                    if not ok_link:
+                    if not ok_link or resolved_link is None:
                         failures.append(
                             f"broken link in {f_rel}: '{raw_ref}' ({err_link})"
                         )
+                        continue
+
+                    if (
+                        is_md_link
+                        and "#" in raw_ref
+                        and norm_rel.lower().endswith(".md")
+                        and resolved_link.is_file()
+                        and safe_is_within(resolved_link.resolve(), target_resolved)
+                    ):
+                        frag = unquote(raw_ref.split("#", 1)[1]).strip()
+                        try:
+                            target_slugs = _get_heading_slugs(resolved_link)
+                            if not frag or frag not in target_slugs:
+                                failures.append(
+                                    f"broken anchor in {f_rel}: '{raw_ref}' (heading '#{frag}' not found in {norm_rel})"
+                                )
+                        except OSError as exc:
+                            failures.append(
+                                f"cannot read anchor target '{norm_rel}' from {f_rel}: {exc}"
+                            )
 
     # 6. Non-echoing instruction-file prompt-smuggling scan
     for adv in scan_instruction_smuggling(target_resolved):
@@ -2103,8 +2882,10 @@ def handle_rollback(args: argparse.Namespace) -> int:
         return 1
 
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        if manifest_path.lstat().st_size > MAX_JSON_BYTES:
+            raise ValueError(f"manifest.json exceeds max_bytes ({MAX_JSON_BYTES})")
+        manifest = strict_json_loads(manifest_path.read_bytes().decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
         print(f"error: failed to load manifest.json: {exc}", file=sys.stderr)
         return 1
 
@@ -2370,6 +3151,8 @@ def handle_verify(args: argparse.Namespace) -> int:
         max_tokens=args.max_tokens,
         stage=args.stage,
         strict_placeholders=args.strict_placeholders,
+        deny_file=Path(args.deny_file) if args.deny_file else None,
+        allowlist=Path(args.allowlist) if args.allowlist else None,
     )
 
     if args.check_out:
@@ -2461,6 +3244,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--strict-placeholders",
         action="store_true",
         help="Fail if unrendered scaffold placeholders appear outside template/",
+    )
+    verify_parser.add_argument(
+        "--deny-file",
+        default=None,
+        help="Optional 0600-protected file of literal deny terms (one per line, # comments allowed)",
+    )
+    verify_parser.add_argument(
+        "--allowlist",
+        default=None,
+        help="Optional JSON allowlist ([{path, rule, reason, expires?}]) for hygiene exceptions",
     )
     verify_parser.add_argument(
         "--json",

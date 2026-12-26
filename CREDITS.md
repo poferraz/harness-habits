@@ -7,7 +7,7 @@
 - **Project:** [ChiefGyk3D/Clouds-Against-Humanity](https://github.com/ChiefGyk3D/Clouds-Against-Humanity)
 - **Specific Document:** [`docs/wiki/Enterprise-Engineering-Habits.md`](https://github.com/ChiefGyk3D/Clouds-Against-Humanity/blob/main/docs/wiki/Enterprise-Engineering-Habits.md)
 - **License:** Apache License 2.0 (with `NOTICE`)
-- **What we draw from it:** All 10 core engineering habits distilled here in original wording — everything-is-code & review, separation of duties (checker ≠ changer), least privilege, default deny & protect before creation, written threat model with accepted risks, numbered stage gates, runbooks written before needed, blameless post-mortems, verify-then-record with dates, and defaulting to boring/open/replaceable tools.
+- **What we draw from it:** All 10 core engineering habits distilled here in original wording — everything-is-code & review, separation of duties (checker ≠ changer), least privilege, default deny & protect before creation, written threat model with accepted risks, numbered stage gates, runbooks written before needed, blameless post-mortems, verify-then-record with dates, and defaulting to boring/open/replaceable tools — plus clean-room mechanical verification concepts (value-silent secret and `.env.example` placeholder checks, PNG metadata chunk allowlisting, Markdown `#anchor`/table integrity, and monotonic stage-gate verification).
 
 No cloud infrastructure code (OpenTofu, Spacelift, Twingate modules) from `Clouds-Against-Humanity` is copied or redistributed in this repository; `harness-habits` distills the concepts into a lightweight, tool-agnostic agent harness.
 
@@ -26,6 +26,7 @@ No cloud infrastructure code (OpenTofu, Spacelift, Twingate modules) from `Cloud
 - **Git Your Ship Together (`ChiefGyk3D/git-your-ship-together`, Apache-2.0 with `NOTICE`):** Conceptual patterns for SHA-pinned GitHub Actions workflows, Dependabot cooldown windows, and MITRE ATLAS / redaction-first PR and issue hygiene.
 - **Git Bouncer (`ylove/git-bouncer` / `ChiefGyk3D/git-bouncer`, Apache-2.0 with `NOTICE`):** Clean-room conceptual inspiration for Unicode/default-ignorable path collision folding and untrusted-repo autorun inventory checks.
 - **Scrum Around and Find Out (`ChiefGyk3D/scrum-around-and-find-out`, Apache-2.0 with `NOTICE`):** Clean-room conceptual inspiration for non-echoing instruction-file prompt-smuggling scans (`PATH:LINE: CATEGORY [hash6]`).
+- **FAFO (`ChiefGyk3D/FAFO`, Apache-2.0):** Clean-room conceptual inspiration for bounded, non-recursive strict JSON validation (`max_bytes`, `max_depth`, duplicate-key rejection, and non-finite constant rejection).
 - **Contributor Covenant 2.1** (CC BY 4.0): Code of Conduct baseline.
 
 ## 4. Interactive Confirmation Pattern
