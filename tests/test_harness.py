@@ -898,10 +898,11 @@ class TestBundleDSupplyChainHardening(unittest.TestCase):
                 text = wf.read_text(encoding="utf-8")
                 lines = text.splitlines()
 
-                # Top-level permissions: {}
+                # Top-level permissions: {} and no read-all / write-all anywhere
                 self.assertRegex(text, r"(?m)^permissions:\s*\{\}\s*$")
+                self.assertNotRegex(text, r"\b(write-all|read-all)\b")
 
-                # Every job under jobs: must declare timeout-minutes
+                # Every job under jobs: must declare timeout-minutes and scoped permissions
                 in_jobs = False
                 job_blocks: list[tuple[str, list[str]]] = []
                 cur_job: str | None = None
@@ -930,6 +931,32 @@ class TestBundleDSupplyChainHardening(unittest.TestCase):
                         any(re.match(r"^\s{4}timeout-minutes:\s*\d+\s*$", jl) for jl in jlines),
                         f"{wf} job '{job_name}' missing timeout-minutes",
                     )
+                    perm_idx = next(
+                        (i for i, jl in enumerate(jlines) if re.match(r"^\s{4}permissions:\s*$", jl)),
+                        None,
+                    )
+                    self.assertIsNotNone(
+                        perm_idx,
+                        f"{wf} job '{job_name}' missing scoped permissions block",
+                    )
+                    perm_entries: list[str] = []
+                    for jl in jlines[perm_idx + 1 :]:
+                        if not jl.strip() or jl.lstrip().startswith("#"):
+                            continue
+                        if len(jl) - len(jl.lstrip(" ")) <= 4:
+                            break
+                        perm_entries.append(jl)
+                    self.assertGreaterEqual(
+                        len(perm_entries),
+                        1,
+                        f"{wf} job '{job_name}' permissions block has no entries",
+                    )
+                    for pe in perm_entries:
+                        self.assertRegex(
+                            pe,
+                            r"^\s{6}[a-z-]+:\s*(read|write|none)\s*$",
+                            f"{wf} job '{job_name}' invalid permission entry: {pe!r}",
+                        )
 
                 # Every uses: line must be pinned to a 40-char hex SHA with a # v... tag comment
                 for idx, line in enumerate(lines):
@@ -972,9 +999,55 @@ class TestBundleDSupplyChainHardening(unittest.TestCase):
         for cfg in configs:
             with self.subTest(config=str(cfg.relative_to(REPO_ROOT))):
                 self.assertTrue(cfg.is_file())
-                text = cfg.read_text(encoding="utf-8")
-                self.assertRegex(text, r"(?ms)^\s+cooldown:\s*\n\s+default-days:\s*7\b")
-                self.assertRegex(text, r"(?m)^\s+groups:\s*$")
+                lines = cfg.read_text(encoding="utf-8").splitlines()
+
+                cooldown_idx = next(
+                    (i for i, ln in enumerate(lines) if re.match(r"^(\s+)cooldown:\s*$", ln)),
+                    None,
+                )
+                self.assertIsNotNone(cooldown_idx, f"{cfg} missing cooldown:")
+                cooldown_indent = len(lines[cooldown_idx]) - len(lines[cooldown_idx].lstrip(" "))
+                cooldown_children = []
+                for ln in lines[cooldown_idx + 1 :]:
+                    if not ln.strip() or ln.lstrip().startswith("#"):
+                        continue
+                    if len(ln) - len(ln.lstrip(" ")) <= cooldown_indent:
+                        break
+                    cooldown_children.append(ln)
+                self.assertTrue(
+                    any(re.match(r"^\s+default-days:\s*7\s*$", ln) for ln in cooldown_children),
+                    f"{cfg} cooldown block missing nested 'default-days: 7'",
+                )
+
+                groups_idx = next(
+                    (i for i, ln in enumerate(lines) if re.match(r"^(\s+)groups:\s*$", ln)),
+                    None,
+                )
+                self.assertIsNotNone(groups_idx, f"{cfg} missing groups:")
+                groups_indent = len(lines[groups_idx]) - len(lines[groups_idx].lstrip(" "))
+                group_children = []
+                for ln in lines[groups_idx + 1 :]:
+                    if not ln.strip() or ln.lstrip().startswith("#"):
+                        continue
+                    if len(ln) - len(ln.lstrip(" ")) <= groups_indent:
+                        break
+                    group_children.append(ln)
+                ga_idx = next(
+                    (i for i, ln in enumerate(group_children) if re.match(r"^\s+github-actions:\s*$", ln)),
+                    None,
+                )
+                self.assertIsNotNone(ga_idx, f"{cfg} groups block missing nested 'github-actions:'")
+                ga_indent = len(group_children[ga_idx]) - len(group_children[ga_idx].lstrip(" "))
+                self.assertGreater(ga_indent, groups_indent)
+                ga_children = []
+                for ln in group_children[ga_idx + 1 :]:
+                    if len(ln) - len(ln.lstrip(" ")) <= ga_indent:
+                        break
+                    ga_children.append(ln)
+                self.assertTrue(
+                    any(re.match(r"^\s+patterns:\s*$", ln) for ln in ga_children),
+                    f"{cfg} github-actions group missing nested 'patterns:'",
+                )
 
     def test_skill_md_and_plan_grill_prompt_3_warn_scorecard_requires_public_repo(self) -> None:
         skill_text = (REPO_ROOT / "SKILL.md").read_text(encoding="utf-8")
