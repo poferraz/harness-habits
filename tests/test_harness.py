@@ -6,6 +6,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -856,8 +857,10 @@ class TestRepositoryReleaseReadiness(unittest.TestCase):
         ci = REPO_ROOT / ".github" / "workflows" / "ci.yml"
         self.assertTrue(ci.is_file())
         text = ci.read_text(encoding="utf-8")
-        self.assertIn("python3 -m unittest discover -s tests", text)
-        self.assertIn("python3 tools/harness.py verify .", text)
+        self.assertRegex(text, r"(?m)^permissions:\s*\{\}\s*$")
+        self.assertRegex(text, r"(?m)^concurrency:\s*$")
+        self.assertIn("python3 -I -m unittest discover -s tests", text)
+        self.assertIn("python3 -I tools/harness.py verify . --strict-placeholders", text)
 
     def test_all_stages_have_context_and_passing_check_receipts(self) -> None:
         for stage in self.EXPECTED_STAGES:
@@ -869,6 +872,232 @@ class TestRepositoryReleaseReadiness(unittest.TestCase):
                 self.assertTrue(chk.is_file(), f"missing {chk}")
                 first_line = chk.read_text(encoding="utf-8").splitlines()[:1] or [""]
                 self.assertEqual(first_line[0].strip(), "pass", f"{chk} line 1 is not 'pass'")
+
+
+class TestBundleDSupplyChainHardening(unittest.TestCase):
+    WORKFLOW_FILES = (
+        REPO_ROOT / ".github" / "workflows" / "ci.yml",
+        REPO_ROOT / ".github" / "workflows" / "scorecard.yml",
+        REPO_ROOT / ".github" / "workflows" / "release-please.yml",
+        REPO_ROOT / "template" / "github-pack" / ".github" / "workflows" / "scorecard.yml",
+    )
+
+    def test_workflows_pin_shas_least_privilege_timeouts_and_checkout_creds(self) -> None:
+        discovered = sorted(
+            list((REPO_ROOT / ".github" / "workflows").glob("*.yml"))
+            + list((REPO_ROOT / "template" / "github-pack" / ".github" / "workflows").glob("*.yml"))
+        )
+        self.assertEqual(discovered, sorted(self.WORKFLOW_FILES))
+
+        total_uses = 0
+        total_checkouts = 0
+        sha_pin_re = re.compile(r"^[^@\s]+@[0-9a-f]{40}\s+#\s+v\d")
+
+        for wf in discovered:
+            with self.subTest(workflow=str(wf.relative_to(REPO_ROOT))):
+                text = wf.read_text(encoding="utf-8")
+                lines = text.splitlines()
+
+                # Top-level permissions: {} and no read-all / write-all anywhere
+                self.assertRegex(text, r"(?m)^permissions:\s*\{\}\s*$")
+                self.assertNotRegex(text, r"\b(write-all|read-all)\b")
+
+                # Every job under jobs: must declare timeout-minutes and scoped permissions
+                in_jobs = False
+                job_blocks: list[tuple[str, list[str]]] = []
+                cur_job: str | None = None
+                cur_lines: list[str] = []
+                for line in lines:
+                    if re.match(r"^jobs:\s*$", line):
+                        in_jobs = True
+                        continue
+                    if in_jobs:
+                        if line and not line.startswith(" ") and not line.startswith("#"):
+                            break
+                        m_job = re.match(r"^  ([A-Za-z0-9_-]+):\s*$", line)
+                        if m_job:
+                            if cur_job is not None:
+                                job_blocks.append((cur_job, cur_lines))
+                            cur_job = m_job.group(1)
+                            cur_lines = []
+                        elif cur_job is not None:
+                            cur_lines.append(line)
+                if cur_job is not None:
+                    job_blocks.append((cur_job, cur_lines))
+
+                self.assertGreaterEqual(len(job_blocks), 1, f"{wf} has no parsed jobs")
+                for job_name, jlines in job_blocks:
+                    self.assertTrue(
+                        any(re.match(r"^\s{4}timeout-minutes:\s*\d+\s*$", jl) for jl in jlines),
+                        f"{wf} job '{job_name}' missing timeout-minutes",
+                    )
+                    perm_idx = next(
+                        (i for i, jl in enumerate(jlines) if re.match(r"^\s{4}permissions:\s*$", jl)),
+                        None,
+                    )
+                    self.assertIsNotNone(
+                        perm_idx,
+                        f"{wf} job '{job_name}' missing scoped permissions block",
+                    )
+                    perm_entries: list[str] = []
+                    for jl in jlines[perm_idx + 1 :]:
+                        if not jl.strip() or jl.lstrip().startswith("#"):
+                            continue
+                        if len(jl) - len(jl.lstrip(" ")) <= 4:
+                            break
+                        perm_entries.append(jl)
+                    self.assertGreaterEqual(
+                        len(perm_entries),
+                        1,
+                        f"{wf} job '{job_name}' permissions block has no entries",
+                    )
+                    for pe in perm_entries:
+                        self.assertRegex(
+                            pe,
+                            r"^\s{6}[a-z-]+:\s*(read|write|none)\s*$",
+                            f"{wf} job '{job_name}' invalid permission entry: {pe!r}",
+                        )
+
+                # Every uses: line must be pinned to a 40-char hex SHA with a # v... tag comment
+                for idx, line in enumerate(lines):
+                    m_uses = re.match(r"^\s*(?:-\s+)?uses:\s*(.+?)\s*$", line)
+                    if not m_uses:
+                        continue
+                    total_uses += 1
+                    uses_val = m_uses.group(1)
+                    self.assertRegex(
+                        uses_val,
+                        sha_pin_re,
+                        f"{wf}:{idx + 1} uses mutable/uncommented ref: {uses_val!r}",
+                    )
+                    if uses_val.startswith("actions/checkout@"):
+                        total_checkouts += 1
+                        uses_indent = len(line) - len(line.lstrip(" "))
+                        step_indent = uses_indent - 2 if line.lstrip(" ").startswith("- ") else uses_indent
+                        step_block: list[str] = []
+                        for follow in lines[idx + 1 :]:
+                            if follow.strip() and not follow.lstrip().startswith("#"):
+                                f_indent = len(follow) - len(follow.lstrip(" "))
+                                if f_indent < step_indent or (
+                                    f_indent == step_indent and follow.lstrip(" ").startswith("- ")
+                                ):
+                                    break
+                            step_block.append(follow)
+                        self.assertTrue(
+                            any(re.search(r"\bpersist-credentials:\s*false\b", s) for s in step_block),
+                            f"{wf}:{idx + 1} actions/checkout missing 'persist-credentials: false'",
+                        )
+
+        self.assertGreaterEqual(total_uses, 6)
+        self.assertGreaterEqual(total_checkouts, 3)
+
+    def test_dependabot_configs_define_7_day_cooldown_and_groups(self) -> None:
+        configs = (
+            REPO_ROOT / ".github" / "dependabot.yml",
+            REPO_ROOT / "template" / "github-pack" / ".github" / "dependabot.yml",
+        )
+        for cfg in configs:
+            with self.subTest(config=str(cfg.relative_to(REPO_ROOT))):
+                self.assertTrue(cfg.is_file())
+                lines = cfg.read_text(encoding="utf-8").splitlines()
+
+                cooldown_idx = next(
+                    (i for i, ln in enumerate(lines) if re.match(r"^(\s+)cooldown:\s*$", ln)),
+                    None,
+                )
+                self.assertIsNotNone(cooldown_idx, f"{cfg} missing cooldown:")
+                cooldown_indent = len(lines[cooldown_idx]) - len(lines[cooldown_idx].lstrip(" "))
+                cooldown_children = []
+                for ln in lines[cooldown_idx + 1 :]:
+                    if not ln.strip() or ln.lstrip().startswith("#"):
+                        continue
+                    if len(ln) - len(ln.lstrip(" ")) <= cooldown_indent:
+                        break
+                    cooldown_children.append(ln)
+                self.assertTrue(
+                    any(re.match(r"^\s+default-days:\s*7\s*$", ln) for ln in cooldown_children),
+                    f"{cfg} cooldown block missing nested 'default-days: 7'",
+                )
+
+                groups_idx = next(
+                    (i for i, ln in enumerate(lines) if re.match(r"^(\s+)groups:\s*$", ln)),
+                    None,
+                )
+                self.assertIsNotNone(groups_idx, f"{cfg} missing groups:")
+                groups_indent = len(lines[groups_idx]) - len(lines[groups_idx].lstrip(" "))
+                group_children = []
+                for ln in lines[groups_idx + 1 :]:
+                    if not ln.strip() or ln.lstrip().startswith("#"):
+                        continue
+                    if len(ln) - len(ln.lstrip(" ")) <= groups_indent:
+                        break
+                    group_children.append(ln)
+                ga_idx = next(
+                    (i for i, ln in enumerate(group_children) if re.match(r"^\s+github-actions:\s*$", ln)),
+                    None,
+                )
+                self.assertIsNotNone(ga_idx, f"{cfg} groups block missing nested 'github-actions:'")
+                ga_indent = len(group_children[ga_idx]) - len(group_children[ga_idx].lstrip(" "))
+                self.assertGreater(ga_indent, groups_indent)
+                ga_children = []
+                for ln in group_children[ga_idx + 1 :]:
+                    if len(ln) - len(ln.lstrip(" ")) <= ga_indent:
+                        break
+                    ga_children.append(ln)
+                self.assertTrue(
+                    any(re.match(r"^\s+patterns:\s*$", ln) for ln in ga_children),
+                    f"{cfg} github-actions group missing nested 'patterns:'",
+                )
+
+    def test_skill_md_and_plan_grill_prompt_3_warn_scorecard_requires_public_repo(self) -> None:
+        skill_text = (REPO_ROOT / "SKILL.md").read_text(encoding="utf-8")
+        self.assertRegex(
+            skill_text,
+            r"(?is)scorecard\.yml.*?\bpublic\b.*?GitHub repository",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "repo"
+            target.mkdir()
+            res = run_harness("plan", str(target), "--github-pack", "--json")
+            self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
+            payload = json.loads(res.stdout)
+            prompts = {p["number"]: p for p in payload["grill_prompts"]}
+            self.assertIn(3, prompts)
+            q3 = prompts[3]["question"]
+            self.assertIn("scorecard.yml", q3)
+            self.assertRegex(q3, r"(?i)\bpublic\b")
+
+    def test_pr_and_issue_templates_enforce_atlas_redaction_and_not_verified(self) -> None:
+        pr_templates = (
+            REPO_ROOT / ".github" / "PULL_REQUEST_TEMPLATE.md",
+            REPO_ROOT / "template" / "github-pack" / ".github" / "PULL_REQUEST_TEMPLATE.md",
+        )
+        for tpl in pr_templates:
+            with self.subTest(template=str(tpl.relative_to(REPO_ROOT))):
+                self.assertTrue(tpl.is_file())
+                text = tpl.read_text(encoding="utf-8")
+                self.assertIn("MITRE ATLAS High-Scrutiny Review", text)
+                self.assertRegex(text, r"(?i)solid-box")
+                self.assertRegex(text, r"(?i)never blur")
+                self.assertIn("## Not Verified / Residual Gaps", text)
+
+        issue_forms = sorted(
+            p for p in (REPO_ROOT / ".github" / "ISSUE_TEMPLATE").glob("*.yml") if p.name != "config.yml"
+        )
+        self.assertGreaterEqual(len(issue_forms), 2)
+        for form in issue_forms:
+            with self.subTest(issue_form=str(form.relative_to(REPO_ROOT))):
+                text = form.read_text(encoding="utf-8")
+                self.assertRegex(text, r"(?i)redaction-first")
+                self.assertRegex(text, r"(?i)solid-box")
+                self.assertRegex(text, r"(?i)never blur")
+
+        config_yml = REPO_ROOT / ".github" / "ISSUE_TEMPLATE" / "config.yml"
+        self.assertTrue(config_yml.is_file())
+        cfg_text = config_yml.read_text(encoding="utf-8")
+        self.assertRegex(cfg_text, r"(?m)^blank_issues_enabled:\s*false\s*$")
+        self.assertIn("SECURITY.md", cfg_text)
 
 
 if __name__ == "__main__":

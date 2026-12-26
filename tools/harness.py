@@ -487,7 +487,10 @@ def build_plan(
         ),
         GrillPrompt(
             number=3,
-            question="Include opt-in GitHub hardening files (SECURITY.md, PR template, dependabot, Scorecard)?",
+            question=(
+                "Include opt-in GitHub hardening files (SECURITY.md, PR template, dependabot, Scorecard)? "
+                "Note: scorecard.yml requires a PUBLIC GitHub repo (ossf/scorecard-action fails on private repos; skip or remove scorecard.yml if private)."
+            ),
             default="yes (--github-pack)" if include_github_pack else "no (core payload only)",
         ),
     ]

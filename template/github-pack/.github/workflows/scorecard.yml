@@ -1,4 +1,5 @@
-# Opt-in OpenSSF Scorecard baseline (least-privilege read-all).
+# Opt-in OpenSSF Scorecard baseline (least-privilege job permissions).
+# Note: ossf/scorecard-action requires a PUBLIC GitHub repository; skip or remove this file on private repos.
 # For full Copier scaffolding, light/dark SVG branding, release-please, and GitHub SEO,
 # use poferraz/repo-factory (MIT).
 name: OpenSSF Scorecard
@@ -10,23 +11,26 @@ on:
     - cron: "17 6 * * 1"
   workflow_dispatch:
 
-permissions: read-all
+permissions: {}
 
 jobs:
   analysis:
     name: Scorecard analysis
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
+      contents: read
+      actions: read
       security-events: write
       id-token: write
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
       - name: Run analysis
-        uses: ossf/scorecard-action@v2.4.0
+        uses: ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5 # v2.6.0
         with:
           results_file: results.sarif
           results_format: sarif

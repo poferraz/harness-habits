@@ -27,7 +27,7 @@ Follow Habits #2 and #4 strictly — never run mutating `apply` before completin
    ```
    Review detected existing files (including legacy `.cursorrules`), any blocking case-folded or symlink collisions, and the `ADD` / `POINTER` / `APPEND` / `ARCHIVE` / `SKIP` action table. If `Collisions (BLOCKING)` appear, stop and ask the user to resolve them first.
 
-2. **Grill-Me Gate (Human Approval):** Present the numbered Grill-Me decision prompts and their recommended defaults from `plan` output to the user (project name & summary, runtime pointers, optional GitHub pack, archive preservation of existing files, default-deny `.gitignore`). Wait for explicit confirmation before running `apply`.
+2. **Grill-Me Gate (Human Approval):** Present the numbered Grill-Me decision prompts and their recommended defaults from `plan` output to the user (project name & summary, runtime pointers, optional GitHub pack, archive preservation of existing files, default-deny `.gitignore`). Note explicitly that `scorecard.yml` inside `--github-pack` requires a **public** GitHub repository (`ossf/scorecard-action` fails on private repos; skip or remove `scorecard.yml` if the repo is private). Wait for explicit confirmation before running `apply`.
 
 3. **Apply (Archive-First):** Only after the user approves the choices, run `apply` with the confirmed flags:
    ```bash
