@@ -24,6 +24,8 @@ No cloud infrastructure code (OpenTofu, Spacelift, Twingate modules) from `Cloud
 - **Google `release-please`** (`googleapis/release-please`, Apache-2.0): Conventional Commits to SemVer tags and changelogs.
 - **OpenSSF Scorecard** (`ossf/scorecard`, Apache-2.0): Automated repository security checks with `permissions: read-all`.
 - **Git Your Ship Together (`ChiefGyk3D/git-your-ship-together`, Apache-2.0 with `NOTICE`):** Conceptual patterns for SHA-pinned GitHub Actions workflows, Dependabot cooldown windows, and MITRE ATLAS / redaction-first PR and issue hygiene.
+- **Git Bouncer (`ylove/git-bouncer` / `ChiefGyk3D/git-bouncer`, Apache-2.0 with `NOTICE`):** Clean-room conceptual inspiration for Unicode/default-ignorable path collision folding and untrusted-repo autorun inventory checks.
+- **Scrum Around and Find Out (`ChiefGyk3D/scrum-around-and-find-out`, Apache-2.0 with `NOTICE`):** Clean-room conceptual inspiration for non-echoing instruction-file prompt-smuggling scans (`PATH:LINE: CATEGORY [hash6]`).
 - **Contributor Covenant 2.1** (CC BY 4.0): Code of Conduct baseline.
 
 ## 4. Interactive Confirmation Pattern

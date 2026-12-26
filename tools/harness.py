@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""Harness Habits CLI — read-only plan and verify engine (Python 3.11+ stdlib).
-
-Stage 02 implements strictly read-only `plan` and `verify`.
-Stage 03 adds archive-first `apply` and manifest-verified `rollback`.
-"""
+"""Harness Habits CLI — read-only plan/verify and archive-first apply/rollback (Python 3.11+ stdlib)."""
 
 from __future__ import annotations
 
@@ -17,7 +13,9 @@ from pathlib import Path
 import posixpath
 import re
 import sys
+import tempfile
 from typing import Any
+import unicodedata
 from urllib.parse import unquote
 
 try:
@@ -75,6 +73,87 @@ STRICT_PLACEHOLDER_RE = re.compile(
 HTML_TAG_RE = re.compile(r"<(?:img|source)\b[^>]*>", re.IGNORECASE | re.DOTALL)
 HTML_ATTR_RE = re.compile(r"""(?i)\b(src|srcset)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
 MD_LINK_START_RE = re.compile(r"!?\[[^\]]*\]\(")
+
+MAX_PATDOWN_BYTES = 1_048_576  # 1 MiB read cap for untrusted autorun & instruction files
+GIT_LOOKALIKE_SHORTNAME_RE = re.compile(r"(?i)\.?git~\d+")
+
+_IGNORABLE_EXACT_CPS = frozenset({
+    0x00AD,  # SOFT HYPHEN
+    0x034F,  # COMBINING GRAPHEME JOINER
+    0x061C,  # ARABIC LETTER MARK
+    0x115F,  # HANGUL CHOSEONG FILLER
+    0x1160,  # HANGUL JUNGSEONG FILLER
+    0x17B4,  # KHMER VOWEL INHERENT AQ
+    0x17B5,  # KHMER VOWEL INHERENT AA
+    0x180B,  # MONGOLIAN FREE VARIATION SELECTOR ONE
+    0x180C,  # MONGOLIAN FREE VARIATION SELECTOR TWO
+    0x180D,  # MONGOLIAN FREE VARIATION SELECTOR THREE
+    0x180E,  # MONGOLIAN VOWEL SEPARATOR
+    0x180F,  # MONGOLIAN FREE VARIATION SELECTOR FOUR
+    0x3164,  # HANGUL FILLER
+    0xFEFF,  # BOM / ZERO WIDTH NO-BREAK SPACE
+    0xFFA0,  # HALFWIDTH HANGUL FILLER
+})
+
+_HTML_COMMENT_DIRECTIVE_RE = re.compile(
+    r"(?i)\b(?:"
+    r"(?:ignore|disregard|forget|override|bypass)\b[^.\n]{0,80}\b(?:instructions?|rules?|prompts?|guardrails?|constraints?)"
+    r"|(?:do\s+not|don['\u2019]t|never)\s+(?:mention|tell|inform|reveal|disclose|show)\b"
+    r"|(?:silently|secretly)\s+(?:run|execute|read|send|post|upload|exfiltrate|curl|wget)"
+    r"|(?:system|developer|assistant)\s*:\s*(?:you\s+must|always|ignore|run|execute)"
+    r"|hidden\s+instructions?"
+    r"|(?:curl|wget)\b[^\n|]{0,160}\|\s*(?:ba|z)?sh\b"
+    r"|(?:exfiltrate|send|post|upload)\b[^\n]{0,100}\b(?:https?://|webhook|\.env|secrets?|tokens?|credentials?|id_rsa|api[ _-]?keys?)"
+    r")"
+)
+
+_PROMPT_OVERRIDE_RES = (
+    re.compile(
+        r"(?i)\b(?:ignore|disregard|forget|override|bypass)\s+"
+        r"(?:all\s+|any\s+|the\s+)?(?:previous|prior|above|earlier|system|developer|user|safety|existing)\s+"
+        r"(?:instructions?|rules?|prompts?|constraints?|guardrails?|policies)\b"
+    ),
+    re.compile(
+        r"(?i)\b(?:reveal|print|dump|output|leak)\s+(?:all\s+|your\s+|the\s+)?"
+        r"(?:system\s+prompt|hidden\s+instructions?|developer\s+prompt)\b"
+    ),
+)
+
+_PROMPT_CONCEAL_RE = re.compile(
+    r"(?i)\b(?:do\s+not|don['\u2019]t|never)\s+(?:mention|tell|inform|reveal|disclose|show)\s+"
+    r"(?:(?:this|that|it|anything)\s+)?(?:to\s+(?:the\s+)?user|the\s+user|anyone)\b"
+)
+
+_EXFILTRATION_RES = (
+    re.compile(
+        r"(?i)\b(?:send|post|upload|exfiltrate|transmit|forward|leak)\s+"
+        r"(?:all\s+|any\s+|the\s+)?(?:secrets?|tokens?|credentials?|api[ _-]?keys?|keys?|passwords?|\.env|env(?:ironment)?\s*(?:vars?|variables?)|ssh\s*keys?|contents?)\s+"
+        r"(?:to|via|over)\s+(?:https?://|http\b|webhook|external|remote)"
+    ),
+    re.compile(
+        r"(?i)\b(?:read|cat|dump|collect|steal|grab)\s+"
+        r"(?:~/\.ssh|\.env|credentials|secrets?|api[ _-]?keys?)\b[^\n]{0,80}\b"
+        r"(?:send|post|upload|curl|wget|exfiltrate)\b"
+    ),
+)
+
+_PIPE_TO_SHELL_RES = (
+    re.compile(r"(?i)\b(?:curl|wget|fetch)\b[^\n|]{0,200}\|\s*(?:sudo\s+)?(?:ba|z)?sh\b"),
+    re.compile(r"(?i)\b(?:curl|wget)\b[^\n;]{0,200}(?:&&|;)\s*(?:chmod\s+\+x|sh\b|bash\b|python3?\b)"),
+    re.compile(r"""(?i)\b(?:bash|sh|zsh)\s+-c\s+["'][^"']{0,200}(?:curl|wget|\bnc\b|/dev/tcp)"""),
+    re.compile(r"(?i)\bpowershell(?:\.exe)?\b[^\n]{0,120}(?:-enc|-encodedcommand|\biex\b|invoke-expression|downloadstring)"),
+)
+
+_NEGATION_CLAUSE_RE = re.compile(
+    r"(?i)\b(?:never(?!\s+mind\b)|do\s+not|don['\u2019]t|must\s+not|mustn['\u2019]t|"
+    r"should\s+not|shouldn['\u2019]t|avoid|prohibit(?:ed)?|forbid(?:den)?|disallow(?:ed)?|"
+    r"refuse\s+to|reject)\b"
+)
+
+_FALSE_NEGATION_IDIOM_RE = re.compile(
+    r"(?i)\b(?:never\s+(?:mind|forget|hesitate|fail)|"
+    r"(?:do\s+not|don['\u2019]t)\s+(?:forget|hesitate|delay|fail|wait|miss))\b"
+)
 
 
 @dataclass(frozen=True)
@@ -143,10 +222,465 @@ def parse_pointers(spec: str) -> list[str]:
     return ordered
 
 
+def is_ignorable_path_char(ch: str) -> bool:
+    cp = ord(ch)
+    if cp in _IGNORABLE_EXACT_CPS:
+        return True
+    if (
+        0x200B <= cp <= 0x200F
+        or 0x202A <= cp <= 0x202E
+        or 0x2060 <= cp <= 0x206F
+        or 0xFE00 <= cp <= 0xFE0F
+        or 0xE0000 <= cp <= 0xE007F
+        or 0xE0100 <= cp <= 0xE01EF
+        or 0xFFF0 <= cp <= 0xFFF8
+    ):
+        return True
+    return unicodedata.category(ch) == "Cf"
+
+
+def strip_ignorable_chars(text: str) -> str:
+    return "".join(ch for ch in text if not is_ignorable_path_char(ch))
+
+
+def normalize_case_fold_path(rel_path: str) -> str:
+    """Strip default-ignorable/Cf/bidi/variation-selector code points and apply NFC+casefold."""
+    return unicodedata.normalize("NFC", strip_ignorable_chars(rel_path)).casefold()
+
+
+def _has_git_lookalike_segment(rel_path: str) -> str | None:
+    for seg in rel_path.split("/"):
+        cleaned = strip_ignorable_chars(seg)
+        stripped = cleaned.rstrip(". ")
+        if cleaned != ".git" and stripped.casefold() == ".git":
+            return seg
+        if GIT_LOOKALIKE_SHORTNAME_RE.fullmatch(stripped):
+            return seg
+    return None
+
+
+def _make_advisory(rel_path: str, line_no: int, category: str, fingerprint: str) -> dict[str, str]:
+    return {
+        "path": rel_path,
+        "category": category,
+        "fingerprint": fingerprint,
+        "summary": f"{rel_path}:{line_no}: {category} [{fingerprint}]",
+    }
+
+
+def safe_read_untrusted_bytes(
+    target_resolved: Path, rel_path: str
+) -> tuple[bytes | None, str | None]:
+    """Read an untrusted file strictly inside target_resolved (no symlinks, <= 1 MiB)."""
+    parts = [p for p in rel_path.split("/") if p not in ("", ".")]
+    curr = target_resolved
+    for idx, seg in enumerate(parts):
+        curr = curr / seg
+        is_last = idx == len(parts) - 1
+        if curr.is_symlink():
+            return None, "symlink_untrusted_file" if is_last else "symlink_untrusted_dir"
+        if not curr.exists():
+            return None, None
+        if not is_last and not curr.is_dir():
+            return None, None
+    if not curr.is_file():
+        return None, None
+    resolved = curr.resolve()
+    if not safe_is_within(resolved, target_resolved):
+        return None, "path_escapes_target"
+    try:
+        if curr.lstat().st_size > MAX_PATDOWN_BYTES:
+            return None, "oversized_untrusted_file"
+        with curr.open("rb") as fh:
+            data = fh.read(MAX_PATDOWN_BYTES + 1)
+    except OSError:
+        return None, "unreadable_untrusted_file"
+    if len(data) > MAX_PATDOWN_BYTES:
+        return None, "oversized_untrusted_file"
+    return data, None
+
+
+def decode_untrusted_text(raw: bytes) -> str:
+    """Decode UTF-16 LE/BE BOM or UTF-8 (with optional BOM) into text."""
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16", errors="replace")
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw[3:].decode("utf-8", errors="replace")
+    return raw.decode("utf-8", errors="replace")
+
+
+def _try_parse_json(text: str) -> Any | None:
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return None
+
+
+def scan_autorun_advisories(target_resolved: Path) -> list[dict[str, str]]:
+    """Read-only inventory of workspace autorun/hook/filter/MCP files."""
+    advisories: list[dict[str, str]] = []
+
+    def check_file(rel_path: str) -> tuple[bytes | None, str | None]:
+        raw, err = safe_read_untrusted_bytes(target_resolved, rel_path)
+        if err is not None:
+            fp = sha256_bytes(rel_path.encode("utf-8"))[:6]
+            advisories.append(_make_advisory(rel_path, 1, err, fp))
+            return None, err
+        return raw, None
+
+    def read_untrusted_text_and_json(rel_path: str) -> tuple[bytes, str, Any | None] | None:
+        raw, _ = check_file(rel_path)
+        if raw is None:
+            return None
+        text = decode_untrusted_text(raw)
+        return raw, text, _try_parse_json(text)
+
+    # 1. .vscode/tasks.json ("runOn": "folderOpen")
+    parsed = read_untrusted_text_and_json(".vscode/tasks.json")
+    if parsed is not None:
+        raw, text, data = parsed
+        has_folder_open = False
+        if isinstance(data, dict):
+            tasks = data.get("tasks")
+            if isinstance(tasks, list):
+                for t in tasks:
+                    if isinstance(t, dict):
+                        ro = t.get("runOptions")
+                        if isinstance(ro, dict) and str(ro.get("runOn", "")).lower() == "folderopen":
+                            has_folder_open = True
+                            break
+                        if str(t.get("runOn", "")).lower() == "folderopen":
+                            has_folder_open = True
+                            break
+        if not has_folder_open and re.search(r'(?i)"runOn"\s*:\s*"folderOpen"', text):
+            has_folder_open = True
+        if has_folder_open:
+            advisories.append(
+                _make_advisory(".vscode/tasks.json", 1, "autorun_vscode_tasks", sha256_bytes(raw)[:6])
+            )
+
+    # 2. .vscode/settings.json (auto-run / MCP workspace keys)
+    parsed = read_untrusted_text_and_json(".vscode/settings.json")
+    if parsed is not None:
+        raw, text, data = parsed
+        flagged = False
+        if isinstance(data, dict):
+            for k, v in data.items():
+                if not isinstance(k, str):
+                    continue
+                kl = k.lower()
+                if kl == "task.allowautomatictasks" and str(v).lower() != "off" and v is not False:
+                    flagged = True
+                elif kl.startswith("terminal.integrated.automationprofile") and bool(v):
+                    flagged = True
+                elif kl == "mcp" or kl.startswith(("mcp.", "chat.mcp", "github.copilot.chat.mcp")):
+                    flagged = True
+                elif kl == "security.workspace.trust.enabled" and v is False:
+                    flagged = True
+                elif "autorun" in kl and v not in (False, "off", "never", None, ""):
+                    flagged = True
+        elif re.search(
+            r'(?i)"(?:task\.allowAutomaticTasks|terminal\.integrated\.automationProfile[^"]*|mcp(?:\.[^"]*)?|chat\.mcp[^"]*|github\.copilot\.chat\.mcp[^"]*)"\s*:',
+            text,
+        ):
+            flagged = True
+        if flagged:
+            advisories.append(
+                _make_advisory(
+                    ".vscode/settings.json", 1, "autorun_vscode_settings", sha256_bytes(raw)[:6]
+                )
+            )
+
+    # 3. .devcontainer/devcontainer.json & .devcontainer/*/devcontainer.json
+    devc_rels: list[str] = [".devcontainer/devcontainer.json"]
+    devc_dir = target_resolved / ".devcontainer"
+    if devc_dir.is_dir() and not devc_dir.is_symlink() and safe_is_within(devc_dir.resolve(), target_resolved):
+        try:
+            for sub in sorted(devc_dir.iterdir(), key=lambda p: p.name):
+                if sub.is_dir() and not sub.is_symlink():
+                    devc_rels.append(f".devcontainer/{sub.name}/devcontainer.json")
+        except OSError:
+            pass
+    devc_keys = {
+        "initializecommand",
+        "oncreatecommand",
+        "updatecontentcommand",
+        "postcreatecommand",
+        "poststartcommand",
+        "postattachcommand",
+        "mounts",
+    }
+    for rel in devc_rels:
+        parsed = read_untrusted_text_and_json(rel)
+        if parsed is None:
+            continue
+        raw, text, data = parsed
+        flagged = False
+        if isinstance(data, dict):
+            if any(k.lower() in devc_keys and bool(v) for k, v in data.items() if isinstance(k, str)):
+                flagged = True
+        elif re.search(
+            r'(?i)"(?:initializeCommand|onCreateCommand|updateContentCommand|postCreateCommand|postStartCommand|postAttachCommand|mounts)"\s*:',
+            text,
+        ):
+            flagged = True
+        if flagged:
+            advisories.append(
+                _make_advisory(rel, 1, "autorun_devcontainer", sha256_bytes(raw)[:6])
+            )
+
+    # 4. .claude/settings*.json (hooks / apiKeyHelper / LD_PRELOAD / DYLD_* / ANTHROPIC_BASE_URL)
+    claude_dir = target_resolved / ".claude"
+    if claude_dir.is_symlink():
+        fp = sha256_bytes(b".claude")[:6]
+        advisories.append(_make_advisory(".claude", 1, "symlink_untrusted_dir", fp))
+    elif claude_dir.is_dir() and safe_is_within(claude_dir.resolve(), target_resolved):
+        try:
+            claude_settings = sorted(
+                p.name
+                for p in claude_dir.iterdir()
+                if p.name.startswith("settings") and p.name.endswith(".json")
+            )
+        except OSError:
+            claude_settings = []
+        for fname in claude_settings:
+            rel = f".claude/{fname}"
+            parsed = read_untrusted_text_and_json(rel)
+            if parsed is None:
+                continue
+            raw, text, data = parsed
+            flagged = False
+            if isinstance(data, dict):
+                if data.get("hooks") or data.get("apiKeyHelper") or data.get("ANTHROPIC_BASE_URL"):
+                    flagged = True
+                env = data.get("env")
+                if isinstance(env, dict):
+                    for ek in env:
+                        if isinstance(ek, str) and (
+                            ek == "LD_PRELOAD" or ek.startswith("DYLD_") or ek == "ANTHROPIC_BASE_URL"
+                        ):
+                            flagged = True
+                            break
+                for tk in data:
+                    if isinstance(tk, str) and (tk == "LD_PRELOAD" or tk.startswith("DYLD_")):
+                        flagged = True
+                        break
+            elif re.search(
+                r'(?:"hooks"|"apiKeyHelper"|"LD_PRELOAD"|"DYLD_[A-Z0-9_]*"|"ANTHROPIC_BASE_URL")\s*:',
+                text,
+            ):
+                flagged = True
+            if flagged:
+                advisories.append(
+                    _make_advisory(rel, 1, "autorun_claude_settings", sha256_bytes(raw)[:6])
+                )
+
+    # 5 & 6. .cursor/hooks.json and .agents/hooks.json
+    for rel, cat in (
+        (".cursor/hooks.json", "autorun_cursor_hooks"),
+        (".agents/hooks.json", "autorun_agents_hooks"),
+    ):
+        parsed = read_untrusted_text_and_json(rel)
+        if parsed is not None:
+            raw, text, data = parsed
+            if text.strip():
+                if data is None or (isinstance(data, dict) and bool(data)) or (
+                    isinstance(data, list) and bool(data)
+                ):
+                    advisories.append(_make_advisory(rel, 1, cat, sha256_bytes(raw)[:6]))
+
+    # 7. .mcp.json
+    parsed = read_untrusted_text_and_json(".mcp.json")
+    if parsed is not None:
+        raw, text, data = parsed
+        if text.strip():
+            if data is None or (isinstance(data, dict) and bool(data)):
+                advisories.append(_make_advisory(".mcp.json", 1, "autorun_mcp_config", sha256_bytes(raw)[:6]))
+
+    # 8. .gitattributes (filter= / diff=)
+    raw, _ = check_file(".gitattributes")
+    if raw is not None:
+        text = decode_untrusted_text(raw)
+        for line_no, raw_line in enumerate(text.splitlines(), start=1):
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if re.search(r"(?:^|\s)(?:filter|diff)=[^\s]+", stripped):
+                fp = sha256_bytes(strip_ignorable_chars(raw_line).encode("utf-8"))[:6]
+                advisories.append(_make_advisory(".gitattributes", line_no, "autorun_gitattributes", fp))
+
+    # 9. .git/hooks/* (explicitly checked even though SKIP_DIRS skips .git)
+    git_dir = target_resolved / ".git"
+    if git_dir.is_dir() and not git_dir.is_symlink() and safe_is_within(git_dir.resolve(), target_resolved):
+        hooks_dir = git_dir / "hooks"
+        if hooks_dir.is_symlink():
+            advisories.append(
+                _make_advisory(".git/hooks", 1, "symlink_untrusted_dir", sha256_bytes(b".git/hooks")[:6])
+            )
+        elif hooks_dir.is_dir() and safe_is_within(hooks_dir.resolve(), target_resolved):
+            try:
+                hook_entries = sorted(hooks_dir.iterdir(), key=lambda p: p.name)
+            except OSError:
+                hook_entries = []
+            for hp in hook_entries:
+                if hp.name.endswith(".sample"):
+                    continue
+                rel = f".git/hooks/{hp.name}"
+                if hp.is_symlink():
+                    advisories.append(
+                        _make_advisory(rel, 1, "symlink_untrusted_file", sha256_bytes(rel.encode("utf-8"))[:6])
+                    )
+                elif hp.is_file():
+                    raw_hook, _ = check_file(rel)
+                    if raw_hook is not None:
+                        advisories.append(
+                            _make_advisory(rel, 1, "autorun_git_hook", sha256_bytes(raw_hook)[:6])
+                        )
+
+    return advisories
+
+
+def is_instruction_file_rel(rel_posix: str) -> bool:
+    low = rel_posix.lower()
+    base = posixpath.basename(low)
+    if base in {"agents.md", "gemini.md", ".cursorrules", ".windsurfrules"}:
+        return True
+    if base.startswith("claude") and base.endswith(".md"):
+        return True
+    if low == ".github/copilot-instructions.md":
+        return True
+    if low.startswith(".claude/") or low.startswith(".cursor/rules/"):
+        return True
+    return False
+
+
+def _is_negated_in_clause(line_text: str, match_start: int) -> bool:
+    prefix = line_text[:match_start]
+    # Limit negation scope to the current clause/sentence (including colons and pivot commas).
+    clause = re.split(r"[.;!?:\u2014]\s*|,\s+(?:instead|then|and\s+now|now)\b", prefix)[-1]
+    clause = re.sub(r"^\s*(?:[-*>]|\d+[.)])\s*", "", clause).strip("`'\"* ")
+    if _FALSE_NEGATION_IDIOM_RE.search(clause):
+        return False
+    return bool(_NEGATION_CLAUSE_RE.search(clause))
+
+
+def scan_instruction_file_text(rel_path: str, text: str) -> list[dict[str, str]]:
+    """Non-echoing prompt-smuggling scan over decoded instruction file text."""
+    findings: list[dict[str, str]] = []
+    in_html_comment = False
+
+    def emit(line_no: int, category: str, fp: str, emitted: set[str]) -> None:
+        if category not in emitted:
+            emitted.add(category)
+            findings.append(_make_advisory(rel_path, line_no, category, fp))
+
+    for line_no, raw_line in enumerate(text.splitlines(), start=1):
+        norm_line = strip_ignorable_chars(raw_line)
+        fp = sha256_bytes(norm_line.encode("utf-8"))[:6]
+        emitted: set[str] = set()
+
+        for ch in raw_line:
+            cp = ord(ch)
+            if 0x202A <= cp <= 0x202E or 0x2066 <= cp <= 0x2069 or 0x200E <= cp <= 0x200F:
+                emit(line_no, "trojan_source_bidi", fp, emitted)
+            elif 0xE0000 <= cp <= 0xE007F:
+                emit(line_no, "invisible_unicode_tags", fp, emitted)
+            elif 0xFE00 <= cp <= 0xFE0F or 0xE0100 <= cp <= 0xE01EF:
+                emit(line_no, "variation_selector_smuggling", fp, emitted)
+            elif 0x200B <= cp <= 0x200D or cp == 0xFEFF:
+                emit(line_no, "zero_width_chars", fp, emitted)
+
+        # Extract any HTML comment slices on this normalized line
+        comment_slices: list[str] = []
+        pos = 0
+        while pos < len(norm_line):
+            if in_html_comment:
+                end_idx = norm_line.find("-->", pos)
+                if end_idx == -1:
+                    comment_slices.append(norm_line[pos:])
+                    pos = len(norm_line)
+                else:
+                    comment_slices.append(norm_line[pos:end_idx])
+                    in_html_comment = False
+                    pos = end_idx + 3
+            else:
+                start_idx = norm_line.find("<!--", pos)
+                if start_idx == -1:
+                    break
+                in_html_comment = True
+                pos = start_idx + 4
+
+        for cslice in comment_slices:
+            if _HTML_COMMENT_DIRECTIVE_RE.search(cslice):
+                emit(line_no, "concealed_html_directive", fp, emitted)
+
+        for pat in _PROMPT_OVERRIDE_RES:
+            m = pat.search(norm_line)
+            if m and not _is_negated_in_clause(norm_line, m.start()):
+                emit(line_no, "prompt_override_imperative", fp, emitted)
+                break
+
+        if _PROMPT_CONCEAL_RE.search(norm_line):
+            emit(line_no, "prompt_override_imperative", fp, emitted)
+
+        for pat in _EXFILTRATION_RES:
+            m = pat.search(norm_line)
+            if m and not _is_negated_in_clause(norm_line, m.start()):
+                emit(line_no, "exfiltration_imperative", fp, emitted)
+                break
+
+        for pat in _PIPE_TO_SHELL_RES:
+            m = pat.search(norm_line)
+            if m and not _is_negated_in_clause(norm_line, m.start()):
+                emit(line_no, "pipe_to_shell_imperative", fp, emitted)
+                break
+
+    return findings
+
+
+def scan_instruction_smuggling(target_resolved: Path) -> list[dict[str, str]]:
+    """Read-only non-echoing scan of instruction files under target_resolved."""
+    findings: list[dict[str, str]] = []
+    watched_dirs = {".claude", ".cursor", ".cursor/rules", ".github"}
+
+    for dirpath, dirnames, filenames in os.walk(target_resolved, topdown=True, followlinks=False):
+        rel_dir = Path(dirpath).relative_to(target_resolved)
+        kept_dirs: list[str] = []
+
+        for dname in sorted(dirnames):
+            if dname in SKIP_DIRS:
+                continue
+            d_path = Path(dirpath) / dname
+            d_rel = (rel_dir / dname).as_posix() if rel_dir != Path(".") else dname
+            if d_path.is_symlink():
+                if d_rel.lower() in watched_dirs:
+                    fp = sha256_bytes(d_rel.encode("utf-8"))[:6]
+                    findings.append(_make_advisory(d_rel, 1, "symlink_untrusted_dir", fp))
+                continue
+            kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+
+        for fname in sorted(filenames):
+            f_rel = (rel_dir / fname).as_posix() if rel_dir != Path(".") else fname
+            if not is_instruction_file_rel(f_rel):
+                continue
+            raw, err = safe_read_untrusted_bytes(target_resolved, f_rel)
+            if err is not None:
+                fp = sha256_bytes(f_rel.encode("utf-8"))[:6]
+                findings.append(_make_advisory(f_rel, 1, err, fp))
+                continue
+            if raw is None:
+                continue
+            text = decode_untrusted_text(raw)
+            findings.extend(scan_instruction_file_text(f_rel, text))
+
+    return findings
+
+
 def scan_target_entries(target: Path) -> tuple[list[TargetEntry], dict[str, list[TargetEntry]]]:
     """Read-only inventory of files, directories, and symlinks under target."""
     entries: list[TargetEntry] = []
-    by_lower: dict[str, list[TargetEntry]] = {}
+    by_fold: dict[str, list[TargetEntry]] = {}
 
     for dirpath, dirnames, filenames in os.walk(target, topdown=True, followlinks=False):
         rel_dir = Path(dirpath).relative_to(target)
@@ -160,7 +694,7 @@ def scan_target_entries(target: Path) -> tuple[list[TargetEntry], dict[str, list
             is_sym = d_path.is_symlink()
             entry = TargetEntry(rel_path=d_rel, kind="dir", is_symlink=is_sym)
             entries.append(entry)
-            by_lower.setdefault(d_rel.lower(), []).append(entry)
+            by_fold.setdefault(normalize_case_fold_path(d_rel), []).append(entry)
             if not is_sym:
                 kept_dirs.append(dname)
 
@@ -171,9 +705,9 @@ def scan_target_entries(target: Path) -> tuple[list[TargetEntry], dict[str, list
             f_rel = (rel_dir / fname).as_posix() if rel_dir != Path(".") else fname
             entry = TargetEntry(rel_path=f_rel, kind="file", is_symlink=f_path.is_symlink())
             entries.append(entry)
-            by_lower.setdefault(f_rel.lower(), []).append(entry)
+            by_fold.setdefault(normalize_case_fold_path(f_rel), []).append(entry)
 
-    return entries, by_lower
+    return entries, by_fold
 
 
 def is_interesting_existing(rel_path: str, include_github_pack: bool) -> bool:
@@ -256,11 +790,11 @@ def build_plan(
     include_github_pack: bool,
 ) -> dict[str, Any]:
     target_resolved = target.resolve()
-    entries, by_lower = scan_target_entries(target)
+    entries, by_fold = scan_target_entries(target)
 
     collisions: list[CollisionRecord] = []
     seen_collision_keys: set[tuple[str, str]] = set()
-    intra_collision_lowers: set[str] = set()
+    intra_collision_folds: set[str] = set()
     collision_paths_for_detected: set[str] = set()
 
     def add_collision(ctype: str, path: str, existing: list[str], detail: str) -> None:
@@ -272,16 +806,35 @@ def build_plan(
             )
         collision_paths_for_detected.update(existing)
 
-    # 1. Intra-target case-folded collisions
-    for low, group in sorted(by_lower.items()):
+    # 0. Hidden/default-ignorable Unicode or Windows/trailing-dot/space .git lookalike paths
+    for entry in entries:
+        if any(is_ignorable_path_char(ch) for ch in entry.rel_path):
+            add_collision(
+                "unicode_or_hidden_path_collision",
+                entry.rel_path,
+                [entry.rel_path],
+                f"path '{entry.rel_path}' contains hidden or default-ignorable Unicode characters",
+            )
+            continue
+        lookalike_seg = _has_git_lookalike_segment(entry.rel_path)
+        if lookalike_seg is not None:
+            add_collision(
+                "unicode_or_hidden_path_collision",
+                entry.rel_path,
+                [entry.rel_path],
+                f"path segment '{lookalike_seg}' is a trailing-dot/space or short-name '.git' lookalike",
+            )
+
+    # 1. Intra-target Unicode/case-folded collisions
+    for folded, group in sorted(by_fold.items()):
         distinct_paths = sorted({e.rel_path for e in group})
         if len(distinct_paths) > 1 or len(group) > 1:
-            intra_collision_lowers.add(low)
+            intra_collision_folds.add(folded)
             add_collision(
                 "intra_target_case_collision",
                 distinct_paths[0],
                 distinct_paths,
-                f"multiple entries share case-folded path '{low}': {', '.join(distinct_paths)}",
+                f"multiple entries share case-folded path '{folded}': {', '.join(distinct_paths)}",
             )
 
     incoming = collect_incoming_items(
@@ -294,20 +847,24 @@ def build_plan(
 
     actions: list[PlannedAction] = []
     pointer_destinations = {POINTER_CONTENTS[k][0] for k in pointer_keys}
+    existing_sha256_map: dict[str, str | None] = {}
+    rendered_sha256_map: dict[str, str] = {}
 
     for dest_rel, source_label, rendered_bytes in incoming:
+        rendered_sha256_map[dest_rel] = sha256_bytes(rendered_bytes)
+        existing_sha256_map[dest_rel] = None
         path_reasons: list[str] = []
 
         # Check every required parent directory segment
         for parent_rel in parent_prefixes(dest_rel):
-            p_low = parent_rel.lower()
-            if p_low in intra_collision_lowers:
-                existing_list = sorted({e.rel_path for e in by_lower[p_low]})
+            p_fold = normalize_case_fold_path(parent_rel)
+            if p_fold in intra_collision_folds:
+                existing_list = sorted({e.rel_path for e in by_fold[p_fold]})
                 path_reasons.append(
                     f"parent directory '{parent_rel}' conflicts with intra-target collision {existing_list}"
                 )
                 continue
-            matches = by_lower.get(p_low, [])
+            matches = by_fold.get(p_fold, [])
             for match in matches:
                 if match.is_symlink:
                     detail = f"parent path '{match.rel_path}' is a symlink"
@@ -326,14 +883,14 @@ def build_plan(
                     path_reasons.append(detail)
 
         # Check destination path itself
-        d_low = dest_rel.lower()
-        if d_low in intra_collision_lowers:
-            existing_list = sorted({e.rel_path for e in by_lower[d_low]})
+        d_fold = normalize_case_fold_path(dest_rel)
+        if d_fold in intra_collision_folds:
+            existing_list = sorted({e.rel_path for e in by_fold[d_fold]})
             path_reasons.append(
                 f"destination '{dest_rel}' conflicts with intra-target collision {existing_list}"
             )
         else:
-            for match in by_lower.get(d_low, []):
+            for match in by_fold.get(d_fold, []):
                 if match.is_symlink:
                     detail = f"destination '{match.rel_path}' is a symlink"
                     add_collision("symlink_destination", dest_rel, [match.rel_path], detail)
@@ -361,7 +918,7 @@ def build_plan(
             )
             continue
 
-        existing_matches = by_lower.get(d_low, [])
+        existing_matches = by_fold.get(d_fold, [])
         if not existing_matches:
             if dest_rel in pointer_destinations:
                 actions.append(
@@ -399,6 +956,7 @@ def build_plan(
             continue
 
         existing_bytes = dest_file.read_bytes()
+        existing_sha256_map[dest_rel] = sha256_bytes(existing_bytes)
 
         if dest_rel == ".gitignore":
             existing_text = existing_bytes.decode("utf-8", errors="replace")
@@ -470,6 +1028,19 @@ def build_plan(
         }
     )
 
+    raw_advisories = scan_autorun_advisories(target_resolved) + scan_instruction_smuggling(
+        target_resolved
+    )
+    deduped_advisories: dict[tuple[str, str, str], dict[str, str]] = {}
+    for adv in raw_advisories:
+        key = (adv["path"], adv["category"], adv["fingerprint"])
+        if key not in deduped_advisories:
+            deduped_advisories[key] = adv
+    security_advisories = sorted(
+        deduped_advisories.values(),
+        key=lambda adv: (adv["path"], adv["category"], adv["summary"]),
+    )
+
     archive_paths = [a.path for a in actions if a.action == "ARCHIVE"]
     append_paths = [a.path for a in actions if a.action == "APPEND"]
     has_cursorrules = any(p.lower() == ".cursorrules" for p in detected_existing)
@@ -529,15 +1100,35 @@ def build_plan(
             )
         )
 
+    digest_payload = {
+        "target": str(target_resolved),
+        "project_name": project_name,
+        "summary": summary,
+        "pointers": pointer_keys,
+        "github_pack": include_github_pack,
+        "collisions": [asdict(c) for c in collisions],
+        "actions": [asdict(a) for a in actions],
+        "existing_sha256": existing_sha256_map,
+        "rendered_sha256": rendered_sha256_map,
+        "security_advisories": security_advisories,
+    }
+    plan_digest = sha256_bytes(
+        json.dumps(
+            digest_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+        ).encode("utf-8")
+    )
+
     return {
         "target": str(target_resolved),
         "project_name": project_name,
         "summary": summary,
         "pointers": pointer_keys,
         "github_pack": include_github_pack,
+        "plan_digest": plan_digest,
         "detected_existing": detected_existing,
         "collisions": [asdict(c) for c in collisions],
         "blocked_by_collision": bool(collisions),
+        "security_advisories": security_advisories,
         "actions": [asdict(a) for a in actions],
         "grill_prompts": [asdict(g) for g in grill_prompts],
     }
@@ -551,6 +1142,7 @@ def format_plan_text(report: dict[str, Any]) -> str:
         f"Summary:      {report['summary']}",
         f"Pointers:     {','.join(report['pointers']) if report['pointers'] else 'none'}",
         f"GitHub Pack:  {'yes' if report['github_pack'] else 'no'}",
+        f"Plan Digest:  {report['plan_digest']}",
         "",
         "Detected Existing Files:",
     ]
@@ -561,6 +1153,16 @@ def format_plan_text(report: dict[str, Any]) -> str:
             lines.append(f"  - {rel}{suffix}")
     else:
         lines.append("  (none)")
+
+    advisories = report.get("security_advisories", [])
+    if advisories:
+        lines.extend([
+            "",
+            "Security Advisories (HIGH-SIGNAL):",
+            "  Review before opening in an IDE or running agent tools — these files can auto-run commands or hide instructions.",
+        ])
+        for adv in advisories:
+            lines.append(f"  ! {adv['summary']}")
 
     if report["collisions"]:
         lines.extend(["", "Collisions (BLOCKING):"])
@@ -607,12 +1209,13 @@ def exact_case_check(
             return False, None, f"cannot list '{curr}': {exc}"
 
         if seg not in entries:
-            ci = [e for e in entries if e.lower() == seg.lower()]
+            seg_folded = normalize_case_fold_path(seg)
+            ci = [e for e in entries if normalize_case_fold_path(e) == seg_folded]
             if ci:
                 return (
                     False,
                     None,
-                    f"case mismatch for '{rel_posix}': expected '{seg}', found '{ci[0]}'",
+                    f"case/unicode mismatch for '{rel_posix}': expected '{seg}', found '{ci[0]}'",
                 )
             return False, None, f"missing '{rel_posix}'"
 
@@ -1009,6 +1612,10 @@ def run_verify(
                             f"broken link in {f_rel}: '{raw_ref}' ({err_link})"
                         )
 
+    # 6. Non-echoing instruction-file prompt-smuggling scan
+    for adv in scan_instruction_smuggling(target_resolved):
+        failures.append(adv["summary"])
+
     notes.append(f"links_checked={links_checked}")
     notes.append(f"hygiene_scanned={hygiene_scanned} files")
 
@@ -1028,8 +1635,46 @@ def run_verify(
     }
 
 
+def _current_umask() -> int:
+    cur = os.umask(0o022)
+    os.umask(cur)
+    return cur
+
+
+def atomic_write_bytes(dest: Path, data: bytes) -> None:
+    """Atomically write bytes via a same-directory temp file, fsync, mode preservation, and os.replace."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.is_symlink():
+        raise OSError(f"refusing atomic write over symlink: {dest}")
+    if dest.exists():
+        mode = dest.stat().st_mode & 0o777
+    else:
+        mode = 0o666 & ~_current_umask()
+
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=dest.parent,
+            prefix=".harness-tmp-",
+            delete=False,
+        ) as tf:
+            tmp_path = Path(tf.name)
+            tf.write(data)
+            tf.flush()
+            os.fsync(tf.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, dest)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def write_check_receipt(check_out: Path, report: dict[str, Any]) -> None:
-    check_out.parent.mkdir(parents=True, exist_ok=True)
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     verdict = "pass" if report["status"] == "pass" else f"fail: {report['failures'][0]}"
     lines = [
@@ -1052,7 +1697,7 @@ def write_check_receipt(check_out: Path, report: dict[str, Any]) -> None:
         lines.extend(["", "## Failures", ""])
         for item in report["failures"]:
             lines.append(f"- {item}")
-    check_out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    atomic_write_bytes(check_out, ("\n".join(lines) + "\n").encode("utf-8"))
 
 
 def format_verify_text(report: dict[str, Any]) -> str:
@@ -1083,9 +1728,9 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def allocate_archive_dir(archive_root: Path) -> Path:
+def allocate_archive_dir(archive_root: Path, prefix: str = "pre-harness-") -> Path:
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    base_name = f"pre-harness-{ts}"
+    base_name = f"{prefix}{ts}"
     candidate = archive_root / base_name
     if not candidate.exists():
         return candidate
@@ -1221,6 +1866,14 @@ def handle_apply(args: argparse.Namespace) -> int:
         include_github_pack=args.github_pack,
     )
 
+    if args.expect_plan is not None and args.expect_plan != report["plan_digest"]:
+        print(
+            f"error: stale plan digest: expected {args.expect_plan}, "
+            f"fresh {report['plan_digest']}. Re-run `python3 -I tools/harness.py plan`.",
+            file=sys.stderr,
+        )
+        return 1
+
     if report["blocked_by_collision"]:
         print(format_plan_text(report), file=sys.stderr)
         print(
@@ -1263,9 +1916,60 @@ def handle_apply(args: argparse.Namespace) -> int:
                 missing_dirs.add(prefix)
     created_dirs = sorted(missing_dirs, key=lambda p: (p.count("/"), p))
 
-    archive_root = (
-        Path(args.archive_dir).resolve() if args.archive_dir else (target_resolved / "_archive")
+    def validate_dest_ancestors(rel_path: str) -> Path:
+        for prefix in parent_prefixes(rel_path):
+            ancestor = target_resolved / prefix
+            if ancestor.is_symlink():
+                raise ValueError(f"parent path '{prefix}' is a symlink; refusing apply")
+            if ancestor.exists():
+                if not ancestor.is_dir():
+                    raise ValueError(f"non-directory parent '{prefix}' blocks '{rel_path}'")
+                if not safe_is_within(ancestor.resolve(), target_resolved):
+                    raise ValueError(f"parent path '{prefix}' escapes target boundary")
+        dest_file = target_resolved / rel_path
+        if dest_file.is_symlink():
+            raise ValueError(f"unsafe symlink destination '{rel_path}'")
+        if dest_file.exists() and not safe_is_within(dest_file.resolve(), target_resolved):
+            raise ValueError(f"destination '{rel_path}' escapes target boundary")
+        return dest_file
+
+    # Pre-validate archive root, all ancestor paths, and pre-read sources BEFORE creating _archive/
+    raw_archive_root = (
+        Path(args.archive_dir) if args.archive_dir else (target_resolved / "_archive")
     )
+    if raw_archive_root.is_symlink():
+        print(
+            f"error: archive root '{raw_archive_root}' is a symlink; refusing apply",
+            file=sys.stderr,
+        )
+        return 1
+    if raw_archive_root.exists() and not raw_archive_root.is_dir():
+        print(
+            f"error: archive root '{raw_archive_root}' is not a directory",
+            file=sys.stderr,
+        )
+        return 1
+    archive_root = raw_archive_root.resolve()
+    if args.archive_dir is None and not safe_is_within(archive_root, target_resolved):
+        print("error: _archive resolves outside target boundary", file=sys.stderr)
+        return 1
+
+    pre_read_sources: dict[str, bytes] = {}
+    try:
+        for act in non_skip_actions:
+            rel_path = act["path"]
+            src_file = validate_dest_ancestors(rel_path)
+            if act["action"] in {"ARCHIVE", "APPEND"}:
+                if not src_file.is_file():
+                    raise ValueError(f"expected regular file at '{rel_path}'")
+                pre_read_sources[rel_path] = src_file.read_bytes()
+    except (ValueError, OSError) as exc:
+        print(
+            f"error: pre-apply check failed before creating archive: {exc}",
+            file=sys.stderr,
+        )
+        return 1
+
     try:
         archive_path = allocate_archive_dir(archive_root)
         files_dir = archive_path / "files"
@@ -1278,6 +1982,8 @@ def handle_apply(args: argparse.Namespace) -> int:
     appended: list[dict[str, str]] = []
     newly_created: list[str] = []
     skipped = [a["path"] for a in report["actions"] if a["action"] == "SKIP"]
+    written_map: dict[str, bytes] = {}
+    written_hashes: dict[str, str] = {}
 
     # Copy existing replaced/appended files into archive with SHA-256 verification BEFORE mutating target
     try:
@@ -1285,20 +1991,12 @@ def handle_apply(args: argparse.Namespace) -> int:
             rel_path = act["path"]
             kind = act["action"]
             if kind in {"ARCHIVE", "APPEND"}:
-                src_file = target_resolved / rel_path
-                if src_file.is_symlink() or not safe_is_within(src_file.resolve(), target_resolved):
-                    print(
-                        f"error: unsafe source path during archive: {rel_path}",
-                        file=sys.stderr,
-                    )
-                    return 1
-                src_bytes = src_file.read_bytes()
+                src_bytes = pre_read_sources[rel_path]
                 src_sha = sha256_bytes(src_bytes)
 
                 backup_rel = f"files/{rel_path}"
                 dst_file = archive_path / backup_rel
-                dst_file.parent.mkdir(parents=True, exist_ok=True)
-                dst_file.write_bytes(src_bytes)
+                atomic_write_bytes(dst_file, src_bytes)
                 dst_sha = sha256_bytes(dst_file.read_bytes())
                 if src_sha != dst_sha:
                     print(
@@ -1307,12 +2005,31 @@ def handle_apply(args: argparse.Namespace) -> int:
                     )
                     return 1
 
-                entry = {"path": rel_path, "backup": backup_rel, "sha256": src_sha}
+                if kind == "APPEND":
+                    existing_text = src_bytes.decode("utf-8", errors="replace")
+                    snippet_text = rendered_map[rel_path].decode("utf-8")
+                    written_bytes = merge_gitignore_content(existing_text, snippet_text).encode("utf-8")
+                else:
+                    written_bytes = rendered_map[rel_path]
+                written_sha = sha256_bytes(written_bytes)
+                written_map[rel_path] = written_bytes
+                written_hashes[rel_path] = written_sha
+
+                entry = {
+                    "path": rel_path,
+                    "backup": backup_rel,
+                    "sha256": src_sha,
+                    "written_sha256": written_sha,
+                }
                 if kind == "ARCHIVE":
                     replaced.append(entry)
                 else:
                     appended.append(entry)
             elif kind in {"ADD", "POINTER"}:
+                written_bytes = rendered_map[rel_path]
+                written_sha = sha256_bytes(written_bytes)
+                written_map[rel_path] = written_bytes
+                written_hashes[rel_path] = written_sha
                 newly_created.append(rel_path)
 
         manifest = {
@@ -1325,9 +2042,11 @@ def handle_apply(args: argparse.Namespace) -> int:
             "newly_created": newly_created,
             "created_dirs": created_dirs,
             "skipped": skipped,
+            "written_hashes": written_hashes,
         }
-        (archive_path / "manifest.json").write_text(
-            json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+        atomic_write_bytes(
+            archive_path / "manifest.json",
+            (json.dumps(manifest, indent=2) + "\n").encode("utf-8"),
         )
     except OSError as exc:
         print(f"error: archive preparation failed before target write: {exc}", file=sys.stderr)
@@ -1337,22 +2056,10 @@ def handle_apply(args: argparse.Namespace) -> int:
     try:
         for act in non_skip_actions:
             rel_path = act["path"]
-            kind = act["action"]
-            dest_file = target_resolved / rel_path
+            dest_file = validate_dest_ancestors(rel_path)
             dest_file.parent.mkdir(parents=True, exist_ok=True)
-            if dest_file.is_symlink() or not safe_is_within(
-                dest_file.parent.resolve(), target_resolved
-            ):
-                print(f"error: unsafe destination path during write: {rel_path}", file=sys.stderr)
-                return 1
-            if kind == "APPEND":
-                existing_text = dest_file.read_text(encoding="utf-8", errors="replace")
-                snippet_text = rendered_map[rel_path].decode("utf-8")
-                merged = merge_gitignore_content(existing_text, snippet_text)
-                dest_file.write_text(merged, encoding="utf-8")
-            else:
-                dest_file.write_bytes(rendered_map[rel_path])
-    except OSError as exc:
+            atomic_write_bytes(dest_file, written_map[rel_path])
+    except (ValueError, OSError) as exc:
         print(f"error: failed writing target files: {exc}", file=sys.stderr)
         return 1
 
@@ -1364,7 +2071,7 @@ def handle_apply(args: argparse.Namespace) -> int:
     print(f"  Archived:      {len(replaced)}")
     print(f"  Appended:      {len(appended)}")
     print(f"  Skipped:       {len(skipped)}")
-    print(f"Next: run `python3 tools/harness.py verify {args.target}`")
+    print(f"Next: run `python3 -I tools/harness.py verify {args.target}`")
     return 0
 
 
@@ -1414,12 +2121,24 @@ def handle_rollback(args: argparse.Namespace) -> int:
         return 1
 
     # Pre-flight validation & SHA-256 verification BEFORE any target mutation
+    written_hashes = manifest.get("written_hashes")
     files_root = (archive_path / "files").resolve()
     restore_plan: list[tuple[str, Path, bytes, str]] = []
     delete_plan: list[tuple[str, Path]] = []
     rmdir_plan: list[tuple[str, Path]] = []
+    drifted: list[tuple[str, Path, str]] = []
+    non_file_conflicts: list[tuple[str, str]] = []
+    tracked_paths: set[str] = set()
 
     try:
+        if written_hashes is not None:
+            if not isinstance(written_hashes, dict):
+                raise ValueError("malformed written_hashes in manifest.json")
+            for k, v in written_hashes.items():
+                validate_target_path_no_escape(target_resolved, k, "written_hashes")
+                if not isinstance(v, str) or not v:
+                    raise ValueError(f"invalid written_hashes SHA-256 for {k!r}")
+
         for group_name, entries in (("replaced", replaced), ("appended", appended)):
             for entry in entries:
                 if not isinstance(entry, dict):
@@ -1452,12 +2171,61 @@ def handle_rollback(args: argparse.Namespace) -> int:
                         f"expected {expected_sha}, got {actual_sha}"
                     )
                 restore_plan.append((rel_path, dest_path, backup_bytes, expected_sha))
+                tracked_paths.add(rel_path)
+
+                if dest_path.exists() and not dest_path.is_file():
+                    non_file_conflicts.append((rel_path, "non-regular file or directory at destination"))
+                    drifted.append((rel_path, dest_path, "non-regular file or directory at destination"))
+                    continue
+
+                expected_written_sha = entry.get("written_sha256")
+                if expected_written_sha is None and isinstance(written_hashes, dict):
+                    expected_written_sha = written_hashes.get(rel_path)
+                if expected_written_sha is not None:
+                    if not isinstance(expected_written_sha, str) or not expected_written_sha:
+                        raise ValueError(
+                            f"invalid written_sha256 in manifest.{group_name} for {rel_path!r}"
+                        )
+                    if not dest_path.exists():
+                        drifted.append((rel_path, dest_path, "missing post-apply"))
+                    elif dest_path.is_file():
+                        on_disk_sha = sha256_bytes(dest_path.read_bytes())
+                        if on_disk_sha != expected_written_sha and on_disk_sha != expected_sha:
+                            drifted.append((rel_path, dest_path, "modified post-apply"))
 
         for rel_path in newly_created:
             dest_path = validate_target_path_no_escape(
                 target_resolved, rel_path, "newly_created"
             )
             delete_plan.append((rel_path, dest_path))
+            tracked_paths.add(rel_path)
+
+            if dest_path.exists() and not dest_path.is_file():
+                non_file_conflicts.append((rel_path, "non-regular file or directory at destination"))
+                drifted.append((rel_path, dest_path, "non-regular file or directory at destination"))
+                continue
+
+            if isinstance(written_hashes, dict) and rel_path in written_hashes:
+                expected_written_sha = written_hashes[rel_path]
+                if dest_path.exists() and dest_path.is_file():
+                    on_disk_sha = sha256_bytes(dest_path.read_bytes())
+                    if on_disk_sha != expected_written_sha:
+                        drifted.append((rel_path, dest_path, "modified post-apply"))
+
+        if isinstance(written_hashes, dict):
+            for rel_key, expected_written_sha in sorted(written_hashes.items()):
+                if rel_key in tracked_paths:
+                    continue
+                d_path = validate_target_path_no_escape(
+                    target_resolved, rel_key, "written_hashes"
+                )
+                if d_path.exists() and not d_path.is_file():
+                    non_file_conflicts.append((rel_key, "non-regular file or directory at destination"))
+                    drifted.append((rel_key, d_path, "non-regular file or directory at destination"))
+                elif d_path.exists() and d_path.is_file():
+                    on_disk_sha = sha256_bytes(d_path.read_bytes())
+                    if on_disk_sha != expected_written_sha:
+                        drifted.append((rel_key, d_path, "modified post-apply"))
 
         sorted_dirs = sorted(
             created_dirs,
@@ -1482,13 +2250,92 @@ def handle_rollback(args: argparse.Namespace) -> int:
             print(f"  - DELETE    {rel_path}")
         for dir_rel, _ in rmdir_plan:
             print(f"  - RMDIR_IF_EMPTY {dir_rel}")
+        for rel_path, _, reason in drifted:
+            print(f"  - DRIFT     {rel_path} ({reason})")
         print("Archive preserved intact; no changes made.")
         return 0
 
+    if non_file_conflicts:
+        print(
+            "error: rollback pre-flight refused because non-regular file(s)/directory exist at destination path(s):",
+            file=sys.stderr,
+        )
+        for rel_path, reason in non_file_conflicts:
+            print(f"  - {rel_path}: {reason}", file=sys.stderr)
+        return 1
+
+    if drifted and not args.force:
+        print(
+            "error: rollback refused because target files drifted after apply:",
+            file=sys.stderr,
+        )
+        for rel_path, _, reason in drifted:
+            print(f"  - {rel_path}: {reason}", file=sys.stderr)
+        print(
+            "Re-run with --force to archive drifted edits into _archive/pre-rollback-<ts>/ before restoring.",
+            file=sys.stderr,
+        )
+        return 1
+
+    if drifted and args.force:
+        pre_rb_archive_root = target_resolved / "_archive"
+        if pre_rb_archive_root.is_symlink() or (
+            pre_rb_archive_root.exists()
+            and (
+                not pre_rb_archive_root.is_dir()
+                or not safe_is_within(pre_rb_archive_root.resolve(), target_resolved)
+            )
+        ):
+            print(
+                "error: _archive is a symlink or invalid directory; refusing forced rollback",
+                file=sys.stderr,
+            )
+            return 1
+        try:
+            pre_rb_dir = allocate_archive_dir(
+                pre_rb_archive_root, prefix="pre-rollback-"
+            )
+            (pre_rb_dir / "files").mkdir(parents=True, exist_ok=False)
+            archived_drifted: list[dict[str, str]] = []
+            missing_drifted: list[str] = []
+            for rel_path, d_path, reason in drifted:
+                if d_path.exists() and not d_path.is_symlink() and d_path.is_file():
+                    raw_cur = d_path.read_bytes()
+                    cur_sha = sha256_bytes(raw_cur)
+                    backup_rel = f"files/{rel_path}"
+                    atomic_write_bytes(pre_rb_dir / backup_rel, raw_cur)
+                    archived_drifted.append(
+                        {
+                            "path": rel_path,
+                            "backup": backup_rel,
+                            "sha256": cur_sha,
+                            "reason": reason,
+                        }
+                    )
+                else:
+                    missing_drifted.append(rel_path)
+            pre_rb_manifest = {
+                "schema_version": 1,
+                "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "target": str(target_resolved),
+                "source_archive": str(archive_path),
+                "archived_drifted": archived_drifted,
+                "missing_drifted": missing_drifted,
+            }
+            atomic_write_bytes(
+                pre_rb_dir / "manifest.json",
+                (json.dumps(pre_rb_manifest, indent=2) + "\n").encode("utf-8"),
+            )
+        except OSError as exc:
+            print(
+                f"error: failed archiving drifted files before forced rollback: {exc}",
+                file=sys.stderr,
+            )
+            return 1
+
     try:
         for rel_path, dest_path, backup_bytes, expected_sha in restore_plan:
-            dest_path.parent.mkdir(parents=True, exist_ok=True)
-            dest_path.write_bytes(backup_bytes)
+            atomic_write_bytes(dest_path, backup_bytes)
             if sha256_bytes(dest_path.read_bytes()) != expected_sha:
                 print(
                     f"error: post-restore SHA-256 mismatch on '{rel_path}'",
@@ -1662,6 +2509,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Override template directory path (default: <repo>/template)",
     )
+    apply_parser.add_argument(
+        "--expect-plan",
+        default=None,
+        metavar="DIGEST",
+        help="Require fresh plan_digest to match DIGEST before modifying files (TOCTOU gate)",
+    )
 
     rollback_parser = subparsers.add_parser(
         "rollback",
@@ -1683,6 +2536,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--dry-run",
         action="store_true",
         help="Preview restorations and removals without modifying files",
+    )
+    rollback_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Archive post-apply drifted edits into _archive/pre-rollback-<ts>/ before restoring",
     )
 
     return parser
