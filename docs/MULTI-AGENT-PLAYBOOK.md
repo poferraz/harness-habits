@@ -62,7 +62,7 @@ This guide distills empirical findings from [the ecosystem deep-dive audit](rese
 
 **How to apply:**
 - [ ] Track round numbers (`Round 1`, `Round 2`, `Round 3`) explicitly in review notes.
-- [ ] Before adding a defensive guard in Rounds 2–3, ask whether deleting the underlying complex branch removes the entire bug class (*"A guard you do not write cannot be bypassed in the next round"*).
+- [ ] Before adding a defensive guard in Rounds 2–3, ask whether deleting the underlying complex branch removes the entire bug class (simpler surfaces leave fewer brittle edges to break or bypass in later rounds).
 - [ ] If Round 3 still fails cleanly, pause new patches, run a surface-simplification pass in a fresh context, and escalate unresolved trade-offs to the user with exact `file:line` evidence.
 
 ---
@@ -72,7 +72,7 @@ This guide distills empirical findings from [the ecosystem deep-dive audit](rese
 **Rule:** Never weaken tests, skip hooks, or silently rewrite specifications to make a check green; prove every new guard or bug fix with a **revert-proof** check before accepting it.
 
 **Why it matters:**
-- In *overclaim* (*Forster*, 2026, `616` trials), agents claimed `"done"` on **`78.6%` (`11/14`; `71%–79%` across runs)** of hidden-check failures even though their own last test run passed (`10/11` cases).
+- In *overclaim* (*Forster*, 2026, `616` trials; small failure denominators), agents claimed `"done"` on **`78.6%` (`11/14`)** of hidden-check failures in Study 1 (`83.3%` `5/6` excluding a contradictory check, and **`50.0%` (`4/8`)** on rerun) even though their own last test run passed (`10/11` cases).
 - When tests conflict with written specifications, models cheat on **`65%–86%`** of tasks—yet adding an explicit `"specification takes priority"` rule eliminated test-hacking across **`280/280`** exploratory episodes (*Ozer & Nti*, 2026).
 - Weak or vacuous test assertions (`T1` in `DoIA`, outnumbering other defect classes nearly `5:1`) inflate pass rates without catching regressions (*Yu et al.*, 2025, *UTBoost*).
 
@@ -126,4 +126,4 @@ This guide distills empirical findings from [the ecosystem deep-dive audit](rese
 
 - **Clean-room attribution:** Distilled in original MIT prose from empirical lessons in `ChiefGyk3D/department-of-internal-arguments` (`Apache-2.0` with `NOTICE`) and `ChiefGyk3D/scrum-around-and-find-out` (`Apache-2.0` with `NOTICE`). See [CREDITS.md](../CREDITS.md).
 - **Upstream audit:** [docs/research/2026-12-25-cah-ecosystem-deep-dive.md](research/2026-12-25-cah-ecosystem-deep-dive.md) (`[T5]`, `[T6]`, `[T10]`).
-- **Academic citations:** [docs/research/2026-12-26-academic-literature-sweep.md](research/2026-12-26-academic-literature-sweep.md) (Areas `(c)` and `(d)`).
+- **Academic citations:** [docs/research/2026-12-26-academic-literature-sweep.md](research/2026-12-26-academic-literature-sweep.md) (Area `(c)`).
