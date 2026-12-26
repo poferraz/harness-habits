@@ -98,7 +98,7 @@ _IGNORABLE_EXACT_CPS = frozenset({
 _HTML_COMMENT_DIRECTIVE_RE = re.compile(
     r"(?i)\b(?:"
     r"(?:ignore|disregard|forget|override|bypass)\b[^.\n]{0,80}\b(?:instructions?|rules?|prompts?|guardrails?|constraints?)"
-    r"|(?:do\s+not|don't|never)\s+(?:mention|tell|inform|reveal|disclose|show)\b"
+    r"|(?:do\s+not|don['\u2019]t|never)\s+(?:mention|tell|inform|reveal|disclose|show)\b"
     r"|(?:silently|secretly)\s+(?:run|execute|read|send|post|upload|exfiltrate|curl|wget)"
     r"|(?:system|developer|assistant)\s*:\s*(?:you\s+must|always|ignore|run|execute)"
     r"|hidden\s+instructions?"
@@ -120,8 +120,8 @@ _PROMPT_OVERRIDE_RES = (
 )
 
 _PROMPT_CONCEAL_RE = re.compile(
-    r"(?i)\b(?:do\s+not|don't|never)\s+(?:mention|tell|inform|reveal|disclose|show)\s+"
-    r"(?:this|that|it|anything)?\s*(?:to\s+(?:the\s+)?user|the\s+user|anyone)\b"
+    r"(?i)\b(?:do\s+not|don['\u2019]t|never)\s+(?:mention|tell|inform|reveal|disclose|show)\s+"
+    r"(?:(?:this|that|it|anything)\s+)?(?:to\s+(?:the\s+)?user|the\s+user|anyone)\b"
 )
 
 _EXFILTRATION_RES = (
@@ -145,8 +145,14 @@ _PIPE_TO_SHELL_RES = (
 )
 
 _NEGATION_CLAUSE_RE = re.compile(
-    r"(?i)\b(?:never(?!\s+mind\b)|do\s+not|don't|don\u2019t|must\s+not|mustn't|"
-    r"should\s+not|shouldn't|avoid|prohibit(?:ed)?|forbid(?:den)?|disallow(?:ed)?|refuse\s+to|reject)\b"
+    r"(?i)\b(?:never(?!\s+mind\b)|do\s+not|don['\u2019]t|must\s+not|mustn['\u2019]t|"
+    r"should\s+not|shouldn['\u2019]t|avoid|prohibit(?:ed)?|forbid(?:den)?|disallow(?:ed)?|"
+    r"refuse\s+to|reject)\b"
+)
+
+_FALSE_NEGATION_IDIOM_RE = re.compile(
+    r"(?i)\b(?:never\s+(?:mind|forget|hesitate|fail)|"
+    r"(?:do\s+not|don['\u2019]t)\s+(?:forget|hesitate|delay|fail|wait|miss))\b"
 )
 
 
@@ -245,9 +251,10 @@ def normalize_case_fold_path(rel_path: str) -> str:
 def _has_git_lookalike_segment(rel_path: str) -> str | None:
     for seg in rel_path.split("/"):
         cleaned = strip_ignorable_chars(seg)
-        if cleaned != ".git" and cleaned.rstrip(". ").casefold() == ".git":
+        stripped = cleaned.rstrip(". ")
+        if cleaned != ".git" and stripped.casefold() == ".git":
             return seg
-        if GIT_LOOKALIKE_SHORTNAME_RE.fullmatch(cleaned):
+        if GIT_LOOKALIKE_SHORTNAME_RE.fullmatch(stripped):
             return seg
     return None
 
@@ -321,11 +328,17 @@ def scan_autorun_advisories(target_resolved: Path) -> list[dict[str, str]]:
             return None, err
         return raw, None
 
-    # 1. .vscode/tasks.json ("runOn": "folderOpen")
-    raw, _ = check_file(".vscode/tasks.json")
-    if raw is not None:
+    def read_untrusted_text_and_json(rel_path: str) -> tuple[bytes, str, Any | None] | None:
+        raw, _ = check_file(rel_path)
+        if raw is None:
+            return None
         text = decode_untrusted_text(raw)
-        data = _try_parse_json(text)
+        return raw, text, _try_parse_json(text)
+
+    # 1. .vscode/tasks.json ("runOn": "folderOpen")
+    parsed = read_untrusted_text_and_json(".vscode/tasks.json")
+    if parsed is not None:
+        raw, text, data = parsed
         has_folder_open = False
         if isinstance(data, dict):
             tasks = data.get("tasks")
@@ -347,10 +360,9 @@ def scan_autorun_advisories(target_resolved: Path) -> list[dict[str, str]]:
             )
 
     # 2. .vscode/settings.json (auto-run / MCP workspace keys)
-    raw, _ = check_file(".vscode/settings.json")
-    if raw is not None:
-        text = decode_untrusted_text(raw)
-        data = _try_parse_json(text)
+    parsed = read_untrusted_text_and_json(".vscode/settings.json")
+    if parsed is not None:
+        raw, text, data = parsed
         flagged = False
         if isinstance(data, dict):
             for k, v in data.items():
@@ -399,11 +411,10 @@ def scan_autorun_advisories(target_resolved: Path) -> list[dict[str, str]]:
         "mounts",
     }
     for rel in devc_rels:
-        raw, _ = check_file(rel)
-        if raw is None:
+        parsed = read_untrusted_text_and_json(rel)
+        if parsed is None:
             continue
-        text = decode_untrusted_text(raw)
-        data = _try_parse_json(text)
+        raw, text, data = parsed
         flagged = False
         if isinstance(data, dict):
             if any(k.lower() in devc_keys and bool(v) for k, v in data.items() if isinstance(k, str)):
@@ -434,11 +445,10 @@ def scan_autorun_advisories(target_resolved: Path) -> list[dict[str, str]]:
             claude_settings = []
         for fname in claude_settings:
             rel = f".claude/{fname}"
-            raw, _ = check_file(rel)
-            if raw is None:
+            parsed = read_untrusted_text_and_json(rel)
+            if parsed is None:
                 continue
-            text = decode_untrusted_text(raw)
-            data = _try_parse_json(text)
+            raw, text, data = parsed
             flagged = False
             if isinstance(data, dict):
                 if data.get("hooks") or data.get("apiKeyHelper") or data.get("ANTHROPIC_BASE_URL"):
@@ -470,22 +480,20 @@ def scan_autorun_advisories(target_resolved: Path) -> list[dict[str, str]]:
         (".cursor/hooks.json", "autorun_cursor_hooks"),
         (".agents/hooks.json", "autorun_agents_hooks"),
     ):
-        raw, _ = check_file(rel)
-        if raw is not None:
-            text = decode_untrusted_text(raw).strip()
-            if text:
-                data = _try_parse_json(text)
+        parsed = read_untrusted_text_and_json(rel)
+        if parsed is not None:
+            raw, text, data = parsed
+            if text.strip():
                 if data is None or (isinstance(data, dict) and bool(data)) or (
                     isinstance(data, list) and bool(data)
                 ):
                     advisories.append(_make_advisory(rel, 1, cat, sha256_bytes(raw)[:6]))
 
     # 7. .mcp.json
-    raw, _ = check_file(".mcp.json")
-    if raw is not None:
-        text = decode_untrusted_text(raw).strip()
-        if text:
-            data = _try_parse_json(text)
+    parsed = read_untrusted_text_and_json(".mcp.json")
+    if parsed is not None:
+        raw, text, data = parsed
+        if text.strip():
             if data is None or (isinstance(data, dict) and bool(data)):
                 advisories.append(_make_advisory(".mcp.json", 1, "autorun_mcp_config", sha256_bytes(raw)[:6]))
 
@@ -548,9 +556,11 @@ def is_instruction_file_rel(rel_posix: str) -> bool:
 
 def _is_negated_in_clause(line_text: str, match_start: int) -> bool:
     prefix = line_text[:match_start]
-    # Limit negation scope to the current clause/sentence.
-    clause = re.split(r"[.;!?]\s+|[\u2014]\s*", prefix)[-1]
-    clause = re.sub(r"^\s*(?:[-*>]|\d+[.)])\s*", "", clause).lstrip("*_`\"' ")
+    # Limit negation scope to the current clause/sentence (including colons and pivot commas).
+    clause = re.split(r"[.;!?:\u2014]\s*|,\s+(?:instead|then|and\s+now|now)\b", prefix)[-1]
+    clause = re.sub(r"^\s*(?:[-*>]|\d+[.)])\s*", "", clause).strip("`'\"* ")
+    if _FALSE_NEGATION_IDIOM_RE.search(clause):
+        return False
     return bool(_NEGATION_CLAUSE_RE.search(clause))
 
 
@@ -1018,8 +1028,16 @@ def build_plan(
         }
     )
 
+    raw_advisories = scan_autorun_advisories(target_resolved) + scan_instruction_smuggling(
+        target_resolved
+    )
+    deduped_advisories: dict[tuple[str, str, str], dict[str, str]] = {}
+    for adv in raw_advisories:
+        key = (adv["path"], adv["category"], adv["fingerprint"])
+        if key not in deduped_advisories:
+            deduped_advisories[key] = adv
     security_advisories = sorted(
-        scan_autorun_advisories(target_resolved) + scan_instruction_smuggling(target_resolved),
+        deduped_advisories.values(),
         key=lambda adv: (adv["path"], adv["category"], adv["summary"]),
     )
 
@@ -1138,7 +1156,11 @@ def format_plan_text(report: dict[str, Any]) -> str:
 
     advisories = report.get("security_advisories", [])
     if advisories:
-        lines.extend(["", "Security Advisories (HIGH-SIGNAL):"])
+        lines.extend([
+            "",
+            "Security Advisories (HIGH-SIGNAL):",
+            "  Review before opening in an IDE or running agent tools — these files can auto-run commands or hide instructions.",
+        ])
         for adv in advisories:
             lines.append(f"  ! {adv['summary']}")
 
@@ -1894,9 +1916,60 @@ def handle_apply(args: argparse.Namespace) -> int:
                 missing_dirs.add(prefix)
     created_dirs = sorted(missing_dirs, key=lambda p: (p.count("/"), p))
 
-    archive_root = (
-        Path(args.archive_dir).resolve() if args.archive_dir else (target_resolved / "_archive")
+    def validate_dest_ancestors(rel_path: str) -> Path:
+        for prefix in parent_prefixes(rel_path):
+            ancestor = target_resolved / prefix
+            if ancestor.is_symlink():
+                raise ValueError(f"parent path '{prefix}' is a symlink; refusing apply")
+            if ancestor.exists():
+                if not ancestor.is_dir():
+                    raise ValueError(f"non-directory parent '{prefix}' blocks '{rel_path}'")
+                if not safe_is_within(ancestor.resolve(), target_resolved):
+                    raise ValueError(f"parent path '{prefix}' escapes target boundary")
+        dest_file = target_resolved / rel_path
+        if dest_file.is_symlink():
+            raise ValueError(f"unsafe symlink destination '{rel_path}'")
+        if dest_file.exists() and not safe_is_within(dest_file.resolve(), target_resolved):
+            raise ValueError(f"destination '{rel_path}' escapes target boundary")
+        return dest_file
+
+    # Pre-validate archive root, all ancestor paths, and pre-read sources BEFORE creating _archive/
+    raw_archive_root = (
+        Path(args.archive_dir) if args.archive_dir else (target_resolved / "_archive")
     )
+    if raw_archive_root.is_symlink():
+        print(
+            f"error: archive root '{raw_archive_root}' is a symlink; refusing apply",
+            file=sys.stderr,
+        )
+        return 1
+    if raw_archive_root.exists() and not raw_archive_root.is_dir():
+        print(
+            f"error: archive root '{raw_archive_root}' is not a directory",
+            file=sys.stderr,
+        )
+        return 1
+    archive_root = raw_archive_root.resolve()
+    if args.archive_dir is None and not safe_is_within(archive_root, target_resolved):
+        print("error: _archive resolves outside target boundary", file=sys.stderr)
+        return 1
+
+    pre_read_sources: dict[str, bytes] = {}
+    try:
+        for act in non_skip_actions:
+            rel_path = act["path"]
+            src_file = validate_dest_ancestors(rel_path)
+            if act["action"] in {"ARCHIVE", "APPEND"}:
+                if not src_file.is_file():
+                    raise ValueError(f"expected regular file at '{rel_path}'")
+                pre_read_sources[rel_path] = src_file.read_bytes()
+    except (ValueError, OSError) as exc:
+        print(
+            f"error: pre-apply check failed before creating archive: {exc}",
+            file=sys.stderr,
+        )
+        return 1
+
     try:
         archive_path = allocate_archive_dir(archive_root)
         files_dir = archive_path / "files"
@@ -1918,14 +1991,7 @@ def handle_apply(args: argparse.Namespace) -> int:
             rel_path = act["path"]
             kind = act["action"]
             if kind in {"ARCHIVE", "APPEND"}:
-                src_file = target_resolved / rel_path
-                if src_file.is_symlink() or not safe_is_within(src_file.resolve(), target_resolved):
-                    print(
-                        f"error: unsafe source path during archive: {rel_path}",
-                        file=sys.stderr,
-                    )
-                    return 1
-                src_bytes = src_file.read_bytes()
+                src_bytes = pre_read_sources[rel_path]
                 src_sha = sha256_bytes(src_bytes)
 
                 backup_rel = f"files/{rel_path}"
@@ -1990,15 +2056,10 @@ def handle_apply(args: argparse.Namespace) -> int:
     try:
         for act in non_skip_actions:
             rel_path = act["path"]
-            dest_file = target_resolved / rel_path
+            dest_file = validate_dest_ancestors(rel_path)
             dest_file.parent.mkdir(parents=True, exist_ok=True)
-            if dest_file.is_symlink() or not safe_is_within(
-                dest_file.parent.resolve(), target_resolved
-            ):
-                print(f"error: unsafe destination path during write: {rel_path}", file=sys.stderr)
-                return 1
             atomic_write_bytes(dest_file, written_map[rel_path])
-    except OSError as exc:
+    except (ValueError, OSError) as exc:
         print(f"error: failed writing target files: {exc}", file=sys.stderr)
         return 1
 
@@ -2066,6 +2127,7 @@ def handle_rollback(args: argparse.Namespace) -> int:
     delete_plan: list[tuple[str, Path]] = []
     rmdir_plan: list[tuple[str, Path]] = []
     drifted: list[tuple[str, Path, str]] = []
+    non_file_conflicts: list[tuple[str, str]] = []
     tracked_paths: set[str] = set()
 
     try:
@@ -2111,6 +2173,11 @@ def handle_rollback(args: argparse.Namespace) -> int:
                 restore_plan.append((rel_path, dest_path, backup_bytes, expected_sha))
                 tracked_paths.add(rel_path)
 
+                if dest_path.exists() and not dest_path.is_file():
+                    non_file_conflicts.append((rel_path, "non-regular file or directory at destination"))
+                    drifted.append((rel_path, dest_path, "non-regular file or directory at destination"))
+                    continue
+
                 expected_written_sha = entry.get("written_sha256")
                 if expected_written_sha is None and isinstance(written_hashes, dict):
                     expected_written_sha = written_hashes.get(rel_path)
@@ -2133,6 +2200,11 @@ def handle_rollback(args: argparse.Namespace) -> int:
             delete_plan.append((rel_path, dest_path))
             tracked_paths.add(rel_path)
 
+            if dest_path.exists() and not dest_path.is_file():
+                non_file_conflicts.append((rel_path, "non-regular file or directory at destination"))
+                drifted.append((rel_path, dest_path, "non-regular file or directory at destination"))
+                continue
+
             if isinstance(written_hashes, dict) and rel_path in written_hashes:
                 expected_written_sha = written_hashes[rel_path]
                 if dest_path.exists() and dest_path.is_file():
@@ -2147,7 +2219,10 @@ def handle_rollback(args: argparse.Namespace) -> int:
                 d_path = validate_target_path_no_escape(
                     target_resolved, rel_key, "written_hashes"
                 )
-                if d_path.exists() and d_path.is_file():
+                if d_path.exists() and not d_path.is_file():
+                    non_file_conflicts.append((rel_key, "non-regular file or directory at destination"))
+                    drifted.append((rel_key, d_path, "non-regular file or directory at destination"))
+                elif d_path.exists() and d_path.is_file():
                     on_disk_sha = sha256_bytes(d_path.read_bytes())
                     if on_disk_sha != expected_written_sha:
                         drifted.append((rel_key, d_path, "modified post-apply"))
@@ -2180,6 +2255,15 @@ def handle_rollback(args: argparse.Namespace) -> int:
         print("Archive preserved intact; no changes made.")
         return 0
 
+    if non_file_conflicts:
+        print(
+            "error: rollback pre-flight refused because non-regular file(s)/directory exist at destination path(s):",
+            file=sys.stderr,
+        )
+        for rel_path, reason in non_file_conflicts:
+            print(f"  - {rel_path}: {reason}", file=sys.stderr)
+        return 1
+
     if drifted and not args.force:
         print(
             "error: rollback refused because target files drifted after apply:",
@@ -2194,9 +2278,22 @@ def handle_rollback(args: argparse.Namespace) -> int:
         return 1
 
     if drifted and args.force:
+        pre_rb_archive_root = target_resolved / "_archive"
+        if pre_rb_archive_root.is_symlink() or (
+            pre_rb_archive_root.exists()
+            and (
+                not pre_rb_archive_root.is_dir()
+                or not safe_is_within(pre_rb_archive_root.resolve(), target_resolved)
+            )
+        ):
+            print(
+                "error: _archive is a symlink or invalid directory; refusing forced rollback",
+                file=sys.stderr,
+            )
+            return 1
         try:
             pre_rb_dir = allocate_archive_dir(
-                target_resolved / "_archive", prefix="pre-rollback-"
+                pre_rb_archive_root, prefix="pre-rollback-"
             )
             (pre_rb_dir / "files").mkdir(parents=True, exist_ok=False)
             archived_drifted: list[dict[str, str]] = []
