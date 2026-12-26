@@ -2476,6 +2476,12 @@ def write_check_receipt(check_out: Path, report: dict[str, Any]) -> None:
         lines.extend(["", "## Failures", ""])
         for item in report["failures"]:
             lines.append(f"- {item}")
+    lines.extend([
+        "",
+        "## Not Verified / Residual Gaps",
+        "",
+        "- [none, or list what green checks did not prove]",
+    ])
     atomic_write_bytes(check_out, ("\n".join(lines) + "\n").encode("utf-8"))
 
 

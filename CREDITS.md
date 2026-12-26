@@ -27,6 +27,8 @@ No cloud infrastructure code (OpenTofu, Spacelift, Twingate modules) from `Cloud
 - **Git Bouncer (`ylove/git-bouncer` / `ChiefGyk3D/git-bouncer`, Apache-2.0 with `NOTICE`):** Clean-room conceptual inspiration for Unicode/default-ignorable path collision folding and untrusted-repo autorun inventory checks.
 - **Scrum Around and Find Out (`ChiefGyk3D/scrum-around-and-find-out`, Apache-2.0 with `NOTICE`):** Clean-room conceptual inspiration for non-echoing instruction-file prompt-smuggling scans (`PATH:LINE: CATEGORY [hash6]`).
 - **FAFO (`ChiefGyk3D/FAFO`, Apache-2.0):** Clean-room conceptual inspiration for bounded, non-recursive strict JSON validation (`max_bytes`, `max_depth`, duplicate-key rejection, and non-finite constant rejection).
+- **Cloudflare Security Audit Skill (`cloudflare/security-audit-skill`, MIT):** Clean-room conceptual inspiration for `Invariant` enforcement links, `UNVERIFIED:` external-control markers, assume-breach checks, and anti-obscurity threat-model rules.
+- **Strategic Herding of IT Tasks (`ChiefGyk3D/Strategic-Herding-of-IT-Tasks`, Apache-2.0 with `NOTICE`):** Clean-room conceptual inspiration for concise beginner stage briefs, `Last tested` / 4-part runbooks with `Irreversible limits`, and `Not Verified / Residual Gaps` reporting.
 - **Contributor Covenant 2.1** (CC BY 4.0): Code of Conduct baseline.
 
 ## 4. Interactive Confirmation Pattern

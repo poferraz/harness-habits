@@ -7,3 +7,7 @@ Replace line 1 with `pass` or `fail: <reason>` only after running a real check (
 | Date | Command / Check | Observed Result |
 |---|---|---|
 | <DATE> | <VERIFY_COMMAND> | <RESULT> |
+
+## Not Verified / Residual Gaps
+
+- <RESIDUAL_GAPS or "None">

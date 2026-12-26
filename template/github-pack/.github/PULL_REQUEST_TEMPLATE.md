@@ -22,6 +22,7 @@ If this PR modifies `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `SKILL.md`, `.github/
 
 - [ ] Instruction/prompt and workflow changes reviewed for hidden directives, indirect prompt injection, or mutable external refs.
 - [ ] Newly added package names, GitHub Actions SHAs, and permissions verified from primary sources (or N/A).
+- [ ] Co-modified rule/guard + verification test changes flagged for extra human review (or N/A).
 
 ## Not Verified / Residual Gaps
 

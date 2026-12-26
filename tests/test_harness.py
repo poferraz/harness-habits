@@ -2628,5 +2628,251 @@ class TestBundleBMetaGuards(unittest.TestCase):
                 )
 
 
+class TestBundleCEpistemicTemplates(unittest.TestCase):
+    @staticmethod
+    def _run_isolated(
+        *args: str, cwd: Path | None = None, stdin_text: str | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-I", str(HARNESS_PY), *args],
+            cwd=str(cwd or REPO_ROOT),
+            input=stdin_text,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_template_core_cold_start_token_and_line_budget(self) -> None:
+        core_dir = REPO_ROOT / "template" / "core"
+        agents_text = (core_dir / "AGENTS.md").read_text(encoding="utf-8")
+        context_text = (core_dir / "CONTEXT.md").read_text(encoding="utf-8")
+        stage_text = (core_dir / "stages" / "00_bootstrap" / "CONTEXT.md").read_text(
+            encoding="utf-8"
+        )
+
+        self.assertLessEqual(len(agents_text.splitlines()), 60)
+        raw_chars = len(agents_text) + len(context_text) + len(stage_text)
+        raw_tokens = (raw_chars + 3) // 4
+        self.assertLessEqual(
+            raw_tokens,
+            1250,
+            f"template/core/ cold-start {raw_tokens} est. tokens exceeds 1,250",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "budget-repo"
+            target.mkdir()
+            res_apply = self._run_isolated(
+                "apply",
+                str(target),
+                "--project-name",
+                "SampleApp",
+                "--summary",
+                "Short sample summary.",
+                "--yes",
+            )
+            self.assertEqual(res_apply.returncode, 0, res_apply.stderr or res_apply.stdout)
+
+            res_verify = self._run_isolated("verify", str(target), "--json")
+            self.assertEqual(res_verify.returncode, 0, res_verify.stderr or res_verify.stdout)
+            payload = json.loads(res_verify.stdout)
+            self.assertEqual(payload["status"], "pass")
+            self.assertLessEqual(payload["agents_lines"], 60)
+            self.assertLessEqual(payload["cold_start_tokens"], 1250)
+
+    def test_template_threat_model_epistemic_and_assume_breach_rules(self) -> None:
+        text = (REPO_ROOT / "template" / "core" / "docs" / "THREAT-MODEL.md").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("UNVERIFIED:", text)
+        self.assertIn("What can it reach?", text)
+        self.assertIn("How will I know?", text)
+        self.assertIn("How do I recover", text)
+        self.assertIn("have I tested it?", text)
+        self.assertRegex(text, r"(?i)no security by obscurity")
+        self.assertRegex(text, r"\|\s*Invariant\b")
+        self.assertRegex(text, r"\|\s*Review-By\s*\|")
+        self.assertIn("Review-By", text)
+
+    def test_template_runbook_epistemic_and_rollback_rules(self) -> None:
+        text = (REPO_ROOT / "template" / "core" / "docs" / "RUNBOOK.md").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("Last tested:", text)
+        for step_label in ("**Run:**", "**Expect:**", "**If not:**", "**Undo:**"):
+            self.assertIn(step_label, text)
+        self.assertIn("**Trigger:**", text)
+        self.assertIn("**Irreversible limits:**", text)
+
+    def test_template_bootstrap_context_guardrails_and_handover(self) -> None:
+        text = (
+            REPO_ROOT / "template" / "core" / "stages" / "00_bootstrap" / "CONTEXT.md"
+        ).read_text(encoding="utf-8")
+        self.assertIn("Do Not Touch", text)
+        self.assertIn("Cost / Quota Ceiling", text)
+        self.assertIn("$0", text)
+        self.assertIn("VERIFY:", text)
+        self.assertIn("Spec > Tests", text)
+        self.assertRegex(text, r"(?i)never weaken assertions")
+        self.assertRegex(text, r"(?i)fail if their fix is reverted")
+        self.assertIn("Handover", text)
+        for handover_field in ("Tried & ruled out", "Watch for", "Do not do"):
+            self.assertIn(handover_field, text)
+
+    def test_check_md_and_write_check_receipt_not_verified_and_backward_compat(self) -> None:
+        harness = load_harness_module()
+        tmpl_check = (
+            REPO_ROOT / "template" / "core" / "stages" / "00_bootstrap" / "check.md"
+        ).read_text(encoding="utf-8")
+        self.assertIn("## Not Verified / Residual Gaps", tmpl_check)
+
+        # 1. Generated check.md via verify --check-out passes subsequent --strict-placeholders
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "receipt-repo"
+            create_valid_icm_repo(target)
+            check_path = target / "stages" / "00_bootstrap" / "check.md"
+
+            res_gen = self._run_isolated(
+                "verify",
+                str(target),
+                "--check-out",
+                str(check_path),
+                "--strict-placeholders",
+                "--json",
+            )
+            self.assertEqual(res_gen.returncode, 0, res_gen.stderr or res_gen.stdout)
+            receipt = check_path.read_text(encoding="utf-8")
+            self.assertEqual(receipt.splitlines()[0], "pass")
+            self.assertIn("## Not Verified / Residual Gaps", receipt)
+            self.assertIsNone(harness.STRICT_PLACEHOLDER_RE.search(receipt))
+
+            res_recheck = self._run_isolated(
+                "verify", str(target), "--strict-placeholders", "--json"
+            )
+            self.assertEqual(res_recheck.returncode, 0, res_recheck.stderr or res_recheck.stdout)
+
+        # 2. Failing write_check_receipt also emits ## Not Verified / Residual Gaps
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "fail-receipt-repo"
+            create_valid_icm_repo(target)
+            (target / "docs" / "LESSONS.md").unlink()
+            check_path = target / "stages" / "00_bootstrap" / "check.md"
+
+            res_fail = self._run_isolated(
+                "verify",
+                str(target),
+                "--check-out",
+                str(check_path),
+                "--strict-placeholders",
+                "--json",
+            )
+            self.assertEqual(res_fail.returncode, 1)
+            fail_receipt = check_path.read_text(encoding="utf-8")
+            self.assertTrue(fail_receipt.splitlines()[0].startswith("fail:"))
+            self.assertIn("## Failures", fail_receipt)
+            self.assertIn("## Not Verified / Residual Gaps", fail_receipt)
+            self.assertIsNone(harness.STRICT_PLACEHOLDER_RE.search(fail_receipt))
+
+        # 3. Historical check.md files without Not Verified remain valid
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "historical-receipt-repo"
+            create_valid_icm_repo(target)
+            write_text(
+                target / "stages" / "00_bootstrap" / "check.md",
+                "pass\n\n# Historical Receipt\n\nDate: 2026-12-25\n",
+            )
+            for extra in ((), ("--strict-placeholders",)):
+                res_hist = self._run_isolated("verify", str(target), *extra, "--json")
+                self.assertEqual(res_hist.returncode, 0, res_hist.stderr or res_hist.stdout)
+                self.assertEqual(json.loads(res_hist.stdout)["status"], "pass")
+
+    def test_pr_templates_require_co_modified_guard_scrutiny_and_not_verified(self) -> None:
+        harness = load_harness_module()
+        repo_tpl = REPO_ROOT / ".github" / "PULL_REQUEST_TEMPLATE.md"
+        pack_tpl = (
+            REPO_ROOT / "template" / "github-pack" / ".github" / "PULL_REQUEST_TEMPLATE.md"
+        )
+        for tpl in (repo_tpl, pack_tpl):
+            with self.subTest(template=str(tpl.relative_to(REPO_ROOT))):
+                text = tpl.read_text(encoding="utf-8")
+                self.assertRegex(
+                    text,
+                    r"- \[ \] Co-modified rule/guard \+ verification test changes flagged for extra human review",
+                )
+                self.assertIn("## Not Verified / Residual Gaps", text)
+
+        self.assertIsNone(
+            harness.STRICT_PLACEHOLDER_RE.search(repo_tpl.read_text(encoding="utf-8"))
+        )
+
+    def test_fresh_install_apply_verify_and_strict_placeholders_lifecycle(self) -> None:
+        harness = load_harness_module()
+        for use_pack in (False, True):
+            with self.subTest(github_pack=use_pack), tempfile.TemporaryDirectory() as tmp:
+                target = Path(tmp) / "fresh-install"
+                target.mkdir()
+                apply_args = [
+                    "apply",
+                    str(target),
+                    "--project-name",
+                    "AcmeApp",
+                    "--summary",
+                    "Acme summary line.",
+                    "--yes",
+                ]
+                if use_pack:
+                    apply_args.append("--github-pack")
+
+                res_apply = self._run_isolated(*apply_args)
+                self.assertEqual(res_apply.returncode, 0, res_apply.stderr or res_apply.stdout)
+
+                # Non-strict verify passes immediately on fresh install
+                res_verify = self._run_isolated("verify", str(target), "--json")
+                self.assertEqual(res_verify.returncode, 0, res_verify.stderr or res_verify.stdout)
+
+                # Strict verify fails on unrendered <...> template tokens until filled
+                res_strict_before = self._run_isolated(
+                    "verify", str(target), "--strict-placeholders", "--json"
+                )
+                self.assertEqual(res_strict_before.returncode, 1)
+                before_payload = json.loads(res_strict_before.stdout)
+                self.assertTrue(
+                    any("unrendered placeholder" in f for f in before_payload["failures"]),
+                    before_payload["failures"],
+                )
+
+                # Fill all remaining placeholders across installed files
+                for md_path in sorted(target.rglob("*.md")):
+                    if "_archive" in md_path.parts:
+                        continue
+                    content = md_path.read_text(encoding="utf-8")
+                    if harness.STRICT_PLACEHOLDER_RE.search(content):
+                        write_text(
+                            md_path,
+                            harness.STRICT_PLACEHOLDER_RE.sub("configured-value", content),
+                        )
+
+                # Also satisfy check.md pass + date receipt via --check-out
+                check_path = target / "stages" / "00_bootstrap" / "check.md"
+                res_check_out = self._run_isolated(
+                    "verify",
+                    str(target),
+                    "--check-out",
+                    str(check_path),
+                    "--strict-placeholders",
+                    "--json",
+                )
+                self.assertEqual(
+                    res_check_out.returncode, 0, res_check_out.stderr or res_check_out.stdout
+                )
+
+                res_strict_after = self._run_isolated(
+                    "verify", str(target), "--strict-placeholders", "--json"
+                )
+                self.assertEqual(
+                    res_strict_after.returncode, 0, res_strict_after.stderr or res_strict_after.stdout
+                )
+
+
 if __name__ == "__main__":
     unittest.main()
